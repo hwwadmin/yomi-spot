@@ -34,7 +34,7 @@ type Timing struct {
 	// OfflineGrace 从首次确认失联起算，缺省取心跳超时与许可周期中的较大值。
 	OfflineGrace     time.Duration
 	PermitDuration   time.Duration
-	CommandTimeout   time.Duration
+	CommandTimeout   time.Duration // 指令未确认时暂停常驻或排空竞价，缺省取心跳超时。
 	OperationTimeout time.Duration
 	ShutdownTimeout  time.Duration
 }
@@ -60,7 +60,7 @@ type ScalingWindows struct {
 	RequiredSamples  int
 	MinUptime        time.Duration
 	IdleTimeout      time.Duration
-	DrainTimeout     time.Duration
+	DrainTimeout     time.Duration // 排空超时只告警，不强制中止执行。零值 10 分钟。
 }
 
 // ScalingLimits 是步长和寿命限制。零寿命表示无主动到期策略。

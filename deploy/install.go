@@ -27,11 +27,7 @@ func Executable() string {
 	return "worker"
 }
 
-func readFile(root *os.Root, name string, limit int64) ([]byte, error) {
-	f, err := root.Open(name)
-	if err != nil {
-		return nil, err
-	}
+func readFile(f io.ReadCloser, limit int64) ([]byte, error) {
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil || int64(len(data)) > limit {
@@ -52,21 +48,41 @@ func Install(source, dest string, c InstallConfig) error {
 		return err
 	}
 	defer root.Close()
-	raw, err := readFile(root, id+".json", 1<<20)
+	return install(dest, c, func(key string) (io.ReadCloser, error) {
+		f, err := root.Open(filepath.FromSlash(key))
+		if err != nil {
+			return nil, err
+		}
+		if stat, err := f.Stat(); err != nil || !stat.Mode().IsRegular() {
+			f.Close()
+			return nil, errInvalid
+		}
+		return f, nil
+	}, func(Stage) {})
+}
+
+func install(dest string, c InstallConfig, open func(string) (io.ReadCloser, error), stage func(Stage)) error {
+	id := c.DeploymentID
+	read := func(key string, limit int64) ([]byte, error) {
+		r, err := open(key)
+		if err != nil {
+			return nil, err
+		}
+		return readFile(r, limit)
+	}
+	stage(Downloading)
+	raw, err := read(id+".json", 1<<20)
 	if err != nil {
 		return err
 	}
-	sig, err := readFile(root, id+".sig", ed25519.SignatureSize)
-	if err != nil || !ed25519.Verify(c.PublicKey, raw, sig) {
+	sig, err := read(id+".sig", ed25519.SignatureSize)
+	stage(Verifying)
+	if err != nil {
 		return errInvalid
 	}
-	var d Deployment
-	if json.Unmarshal(raw, &d) != nil || d.Validate(c.Versions, c.Routes) != nil {
-		return errInvalid
-	}
-	a := d.Artifact
-	if a.Build.DeploymentID != id || a.Build.OS != runtime.GOOS || a.Build.Arch != runtime.GOARCH {
-		return errInvalid
+	a, err := verifyManifest(raw, sig, c)
+	if err != nil {
+		return err
 	}
 	dest = filepath.Clean(dest)
 	if info, err := os.Lstat(dest); err == nil {
@@ -78,7 +94,11 @@ func Install(source, dest string, c InstallConfig) error {
 			return err
 		}
 		defer existing.Close()
-		manifest, err := readFile(existing, "release.json", 1<<20)
+		manifestFile, err := existing.Open("release.json")
+		if err != nil {
+			return err
+		}
+		manifest, err := readFile(manifestFile, 1<<20)
 		if err != nil || !bytes.Equal(raw, manifest) {
 			return errInvalid
 		}
@@ -87,18 +107,38 @@ func Install(source, dest string, c InstallConfig) error {
 			return err
 		}
 		defer f.Close()
-		return a.Verify(f)
+		if err := a.Verify(f); err != nil {
+			return err
+		}
+		// 旧版本只保存清单。只有核对原清单和程序后才补齐签名，不替换已有签名。
+		existingSig, err := existing.Open("release.sig")
+		if os.IsNotExist(err) {
+			out, err := existing.OpenFile("release.sig", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0444)
+			if err != nil {
+				return err
+			}
+			_, err = out.Write(sig)
+			if closeErr := out.Close(); err == nil {
+				err = closeErr
+			}
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		b, err := readFile(existingSig, ed25519.SignatureSize)
+		if err != nil || !bytes.Equal(sig, b) {
+			return errInvalid
+		}
+		return nil
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	in, err := root.Open(filepath.FromSlash(a.ObjectKey))
+	in, err := open(a.ObjectKey)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	if stat, err := in.Stat(); err != nil || !stat.Mode().IsRegular() || stat.Size() != a.SizeBytes {
-		return errInvalid
-	}
 	parent := filepath.Dir(dest)
 	if err = os.MkdirAll(parent, 0755); err != nil {
 		return err
@@ -116,6 +156,7 @@ func Install(source, dest string, c InstallConfig) error {
 	if err = a.Verify(io.TeeReader(in, file)); err != nil {
 		return err
 	}
+	stage(Installing)
 	if err = file.Chmod(0555); err != nil {
 		return err
 	}
@@ -125,8 +166,68 @@ func Install(source, dest string, c InstallConfig) error {
 	if err = os.WriteFile(filepath.Join(dir, "release.json"), raw, 0444); err != nil {
 		return err
 	}
+	if err = os.WriteFile(filepath.Join(dir, "release.sig"), sig, 0444); err != nil {
+		return err
+	}
 	if err = os.Chmod(dir, 0755); err != nil {
 		return err
 	}
 	return os.Rename(dir, dest)
+}
+
+func verifyManifest(raw, sig []byte, c InstallConfig) (Artifact, error) {
+	if len(c.PublicKey) != ed25519.PublicKeySize || !ed25519.Verify(c.PublicKey, raw, sig) {
+		return Artifact{}, errInvalid
+	}
+	var d Deployment
+	if json.Unmarshal(raw, &d) != nil || d.Validate(c.Versions, c.Routes) != nil {
+		return Artifact{}, errInvalid
+	}
+	a := d.Artifact
+	if a.Build.DeploymentID != c.DeploymentID || a.Build.OS != runtime.GOOS || a.Build.Arch != runtime.GOARCH {
+		return Artifact{}, errInvalid
+	}
+	return a, nil
+}
+
+// InstalledArtifact 用独立注入的发布公钥复核已安装的程序及清单。
+// executable 为宿主传入的实际程序路径。返回的 Build、Features 可直接用于 Worker 注册。
+func InstalledArtifact(executable string, c InstallConfig) (Artifact, error) {
+	path, err := filepath.EvalSymlinks(executable)
+	if err != nil || filepath.Base(path) != Executable() {
+		return Artifact{}, errInvalid
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return Artifact{}, errInvalid
+	}
+	defer root.Close()
+	read := func(name string, n int64) ([]byte, error) {
+		f, err := root.Open(name)
+		if err != nil {
+			return nil, errInvalid
+		}
+		return readFile(f, n)
+	}
+	raw, err := read("release.json", 1<<20)
+	if err != nil {
+		return Artifact{}, errInvalid
+	}
+	sig, err := read("release.sig", ed25519.SignatureSize)
+	if err != nil {
+		return Artifact{}, errInvalid
+	}
+	a, err := verifyManifest(raw, sig, c)
+	if err != nil {
+		return Artifact{}, err
+	}
+	f, err := root.Open(Executable())
+	if err != nil {
+		return Artifact{}, errInvalid
+	}
+	defer f.Close()
+	if err = a.Verify(f); err != nil {
+		return Artifact{}, err
+	}
+	return a, nil
 }

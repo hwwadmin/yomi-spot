@@ -23,3 +23,10 @@ func TestRetryOnlyKnownAbort(t *testing.T) {
 		}
 	}
 }
+
+func TestLockBusyOnlyForSDKLock(t *testing.T) {
+	busy := dbError("55P03")
+	if Retryable(busy) || !Retryable(lockError(busy)) || Retryable(lockError(dbError("23505"))) {
+		t.Fatal("unexpected lock retry")
+	}
+}

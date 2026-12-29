@@ -1,6 +1,6 @@
 # 竞价节点管理引擎第一期实施计划
 
-**步骤 01–12 和 14–21 已实现。** 两种任务源使用真实 PostgreSQL 回归，腾讯云适配器和独立 Worker 使用离线平台联调。步骤 13 的单台联调代码已就绪，付费验收待执行。
+**步骤 01–12 和 14–69 已实现。** 两种任务源使用真实 PostgreSQL 回归，腾讯云适配器和独立 Worker 使用离线平台联调。步骤 13 的单台联调代码已就绪，付费验收待执行。
 
 调度核心包括[路由匹配](../internal/matching/allocate.go)、[授权复核](../task/review.go)、[领取裁决](../task/decide.go)、[容量规划](../engine/internal/planner/plan.go)和[伸缩窗口与预算](../engine/scaling.go)。两种 PostgreSQL 入口通过[共享事务](../postgres/pgqueue/internal/txqueue/db.go)调用相同规则。
 
@@ -146,6 +146,130 @@ Windows、Go 1.26.5、临时 PostgreSQL 16.15。用已有表入口查询 `task_i
 
 空表路径略增，万行采样分配量减少约 96%。实际领取仍要解析有序候选，同池写入仍按控制行串行。此处没有测量生产吞吐或进程峰值内存。
 
+## 六、可靠性和业务接入
+
+| 步骤 | 交付 | 复核入口 |
+|---|---|---|
+| 22 | 失租后重新竞争、恢复快照和会话 | [真实数据库易主](../postgres/integration/reacquire_test.go) |
+| 23 | 实例回收查证、退避、告警和人工恢复 | [归属与回执测试](../integration/recovery_test.go) |
+| 24 | 已有表批量运行状态和在途分页 | [管理接口](../postgres/pgqueue/manager.go) |
+| 25 | 独立依赖声明与外部应用编译 | [独立模块检查](../integration/modules_test.go) |
+| 26 | 首次接管、重新调度、等待取消和固定重试间隔 | [管理事务测试](../postgres/integration/operations_test.go) |
+| 27 | 常驻复查、人工暂停保护、指令和排空超时 | [命令测试](../engine/commands_test.go) |
+| 28 | 一次性节点引导和非阻塞观测 | [节点启动](../deploy/bootstrap.go)、[运行事件](../engine/events.go) |
+| 29 | 双端接入与一万行并发领取、续租、提交验证 | [接入示例](embedded-integration.md)、[积压测试](../postgres/integration/backlog_test.go) |
+
+## 七、嵌入装配与运行管理
+
+| 步骤 | 交付 | 复核入口 |
+|---|---|---|
+| 30 | 同步启动、失败清理与两种 PostgreSQL 装配 | [控制端](../postgres/pghost/start.go) |
+| 31 | 可关联并在分页前过滤的只读状态 | [视图联调](../postgres/integration/runtime_view_test.go) |
+| 32 | 独立授权的管理 HTTP 通道 | [管理测试](../managementhttp/http_test.go) |
+| 33 | 池级停领、恢复及指定节点排空回收 | [重启恢复](../postgres/integration/host_test.go)、[回收](../integration/retire_test.go) |
+| 34 | 获取部署标识，复核已安装制品并注册 | [离线子进程](../provider/tencent/cvm/integration/lifecycle_test.go) |
+| 35 | 本地预检、暂停启动和试算 | [启动试算](../integration/pause_test.go) |
+| 36 | 执行次数、阶段进度和工作卷保护 | [磁盘保护](../worker/space_test.go) |
+| 37 | 显式重试预算与双端依赖隔离 | [命令测试](../engine/commands_test.go)、[双端示例](embedded-integration.md) |
+
+## 八、生产接入与外部项目验证
+
+| 步骤 | 交付 | 复核入口 |
+| --- | --- | --- |
+| 38 | 等待云端归属和平台状态，有界重试且复用启动标识 | [注册重试](../worker/registration_test.go)、[延迟库存](../integration/registration_test.go) |
+| 39 | 整池维护开关、停领禁购、恢复自检和暂停容量解释 | [混合池试算](../integration/pause_test.go)、[管理通道](../postgres/integration/host_test.go) |
+| 40 | 在 Finish 事务中直接提供执行者、次数和时间 | [执行事实](../postgres/integration/restart_budget_test.go) |
+| 41 | 非活动任务人工重开，重置预算并隔离历史决定 | [任务管理](../postgres/pgqueue/manager.go)、[旧请求重放](../postgres/integration/restart_budget_test.go) |
+| 42 | 流式计算摘要、签署并上传制品 | [发布校验](../deploy/publish_test.go)、[离线子进程](../provider/tencent/cvm/integration/lifecycle_test.go) |
+| 43 | 单类型 Worker 一次传入执行选项 | [装配示例](../postgres/examples/embedded/worker.go)、[真实文件产物](../postgres/integration/embedded_test.go) |
+| 44 | 有界指标快照、结束节点分页与可选保留期限 | [历史查询](../postgres/integration/node_history_test.go)、[清理保护](../state/history_test.go) |
+| 45 | 三个模块独立打包及五种外部消费组合 | [模块验证](../integration/modules_test.go)、[发布规则](./project-layout.md#发布规则) |
+
+## 九、事务、性能和常驻维护
+
+| 步骤 | 交付 | 复核入口 |
+|---|---|---|
+| 46 | 为 Finish 设置保存点，隔离未接受的领域写入 | [多表、无效输入、超时终结](../postgres/integration/atomic_finish_test.go) |
+| 47 | 常驻身份维护覆盖离线、重启和在途执行 | [注册、撤权、重启及 HTTPS 管理](../postgres/integration/host_test.go) |
+| 48 | 已有表单路由按数据库聚合并按裁决偏移取行 | [稀疏联表](../postgres/integration/scale_test.go)、[常驻预留](../postgres/integration/selection_test.go)、[并发领取和续租](../postgres/integration/backlog_test.go) |
+| 49 | 非阻塞事件区分业务返回和确认提交 | [丢失提交回执](../postgres/integration/lifecycle_test.go)、[事件及隐私](../worker/events_test.go) |
+| 50 | 迁移 006 与 Inspect、Running 统一执行权有效期 | [运行状态](../postgres/integration/atomic_finish_test.go) |
+| 51 | 未登记首轮可重开，冲突携带轮次和原因 | [回滚及并发重开](../postgres/integration/restart_budget_test.go) |
+| 52 | 工作目录可选创建、读写检查和清理异常报告 | [目录探测](../worker/events_test.go)、[磁盘保护](../worker/space_test.go) |
+| 53 | 快照合并与历史保护规则开放给外部存储 | [快照单测](../state/history_test.go)、[持久化恢复](../postgres/integration/node_history_test.go) |
+
+### 步骤 46–53 本地验证记录
+
+Windows amd64、Go 1.26.5、独立 Docker PostgreSQL 16.15。三个模块共通过 159 个顶层测试，其中 44 个为 PostgreSQL 集成测试。Linux 容器使用同一数据库独立运行全量 `-race`，另外执行了 `go vet` 和五种外部模块组合测试。真实腾讯云 `TestLiveSingleSpot` 未运行。
+
+[已有表联表负载](../postgres/integration/scale_test.go)以业务表与依赖表按 ID 关联，初始就绪比例 1%，按优先级降序。每个规模执行 6 轮采样、领取和提交，每轮确认剩余就绪数量、权重、选中 ID 及提交决定。计时包括客户端与数据库之间的真实事务，排除造数。基线使用本轮改动前的工作区和同一测试，表内为单次运行的中位数。
+
+| 候选行 | 操作 | 优化前 | 优化后 |
+|---:|---|---:|---:|
+| 10,000 | 采样 | 41.84 ms | 11.26 ms |
+| 10,000 | 领取 | 48.26 ms | 38.05 ms |
+| 100,000 | 采样 | 420.29 ms | 70.40 ms |
+| 100,000 | 领取 | 471.69 ms | 212.44 ms |
+
+[并发用例](../postgres/integration/backlog_test.go)在独立的全就绪表上启动 4 个 Worker，各领取、续租、提交一次。10 万行中产生 4 个不同的执行和 4 次业务写入，三阶段最大延迟分别为 582.31、10.94 和 19.64 ms。另用单表示例 `BenchmarkMappedSample` 每组测量 5 次，1 万与 10 万行分别为 17,609 和 17,648 B/op，均为 218 allocs/op。分配量仅指 Go 进程。
+
+这些数字用于对比相同环境下的改动，不代表持续吞吐或生产时延承诺。单路由仍需数据库全量校验候选，领取可能再次查询原表，同池写入仍串行。多路由继续走有序游标路径。
+
+## 十、生产接入与持续负载
+
+| 步骤 | 交付 | 复核入口 |
+|---|---|---|
+| 54 | 单路由已有表共用 SingleTable，无截止时间的控制端只需 List 和任务声明 | [双端映射](../postgres/examples/embedded/mapping/queue.go)、[截止时间检查](../postgres/integration/shutdown_test.go) |
+| 55 | 两类队列统一支持 Prepare、Validate、Start 和 Apply，复用已绑定的调度端 | [装配入口](../postgres/pghost/start.go)、[装配校验](../postgres/pghost/start_test.go)、[运行中更新](../postgres/integration/shutdown_test.go) |
+| 56 | 派生上下文继承执行信息，区分临时无法上报进度和执行取消 | [ExecutionFrom 和 TryReport](../worker/handler.go)、[续租时上报](../worker/internal/execution/idle_test.go) |
+| 57 | Worker 主动停领、续租排空、查证、超时归还，支持凭据到期前排空 | [停机时序](../worker/shutdown_test.go)、[两种任务源](../postgres/integration/shutdown_test.go) |
+| 58 | 五种管理操作统一托管事务并核对业务写入行数，提交不明时交给宿主查证 | [事务入口](../postgres/pgqueue/change.go)、[并发冲突与回滚](../postgres/integration/change_test.go)、[丢失回执](../postgres/integration/receipt_test.go) |
+| 59 | 执行历史保留原因码、失败次数、退避时间和耗时，兼容既有记录 | [历史查询](../postgres/pgqueue/manager.go)、[失败后成功](../postgres/integration/change_test.go) |
+| 60 | 同池写入在快照前排队，避免大量新领取堵住续租和提交，空领自适应退避 | [队列争用](../postgres/pgqueue/internal/txqueue/gate_test.go)、[持续压测](../postgres/integration/sustained_test.go)、[实测与限制](./sustained-load.md) |
+| 61 | 完善嵌入式示例、制品发布和迁移指引，独立验证 GORM 宿主 | [生产接入与切换](./embedded-integration.md#生产接入与切换)、[版本变更与文件发布](../postgres/integration/publication_test.go)、[外部事务示例](../integration/testdata/gorm/transaction_test.go) |
+
+### 步骤 54–61 本地验证记录
+
+Windows amd64、Go 1.26.5、独立 Docker PostgreSQL 16.15。三个模块的常规回归通过 178 个顶层测试，跳过需要真实腾讯云环境的 `TestLiveSingleSpot`。Linux 容器对三个模块执行全量 `-race` 通过。另通过 `go vet`、外部模块组合与独立 GORM 宿主测试。自定义实现或模拟 `worker.Worker` 的接入方需补齐 `Shutdown(context.Context) error`。停机时须等 Run 返回后再关闭数据库。
+
+10 万行、10 会话、全部就绪的 5 分钟负载使用默认事务时限，完成 2935 次提交。100 和 500 会话测试放宽了时限，领取 P99 超过默认 5 秒。详见[持续负载记录](./sustained-load.md)中的对账口径、百万行数据和复现步骤。
+
+## 十一、持续并发与接入收尾
+
+| 步骤 | 已实现内容 | 复核入口 |
+|---|---|---|
+| 62 | 独立进程和连接池，完整 Worker 经 HTTPS 注册、领取、报告进度、续期、提交和排空 | [进程负载](../postgres/integration/process_load_test.go)、[实测及限制](sustained-load.md) |
+| 63 | 同库同队列的撤销监听批量查询，空闲降频，领取唤醒，进度可选合并 | [监听](../postgres/pgqueue/watch.go)、[进度](../worker/internal/execution/progress.go) |
+| 64 | 授权与领取独占池，执行按任务加锁，不重写池版本。授权内容按队列和版本复用，始终重读占用 | [事务入口](../postgres/pgqueue/internal/txqueue/db.go)、[跨连接池并发](../postgres/integration/concurrency_test.go) |
+| 65 | 唯一单路由的有界领取，保留常驻匹配和顺序，全量校验仍为默认 | [候选筛选](../postgres/pgqueue/single.go)、[严格和有界对照](../postgres/integration/selection_test.go) |
+| 66 | 已确认的失效许可写入未生效决定，查证封住迟到请求，分批清理过期空领 | [原请求查证](../postgres/pgqueue/claim.go)、[保留期](../postgres/integration/manager_test.go) |
+| 67 | 托管操作按请求号查证和幂等重放，兼容 ORM 影响行数 | [回执与故障注入](../postgres/integration/receipt_test.go)、[GORM](../integration/testdata/gorm/transaction_test.go) |
+| 68 | 宿主取消触发限时优雅停机，临近租约到期先续期再提交，慢写跨期回滚 | [优雅停机](../worker/shutdown_test.go)、[提交边界](../postgres/integration/concurrency_test.go) |
+| 69 | 上线预检、按 Worker 查询、运行视图、嵌入式示例和 Linux 镜像启动验证 | [预检](../postgres/pgqueue/preflight.go)、[管理](../postgres/pgqueue/manager.go)、[镜像入口](../examples/bootstrap/launch_linux_test.go) |
+
+### 步骤 62–69 本地验证记录
+
+Windows amd64 全量通过 201 个顶层测试。Linux amd64 的三个模块全量 `-race` 通过 202 个顶层测试，含 Linux 镜像入口的真实子进程替换。两轮均连接真实 PostgreSQL 16.15，均仅跳过付费的 `TestLiveSingleSpot`。独立 GORM 宿主、模块组合、`go vet` 与格式检查通过。
+
+在同一台机器、相同数据和索引上，10 万行、10 个竞价会话使用全量校验与有界领取分别达到 23.07 和 96.48 次提交/秒。双池 100 会话通过默认事务时限。双池 500 会话各自连续发压 5 分钟，独立复测在默认 5 秒和显式 10 秒事务时限下分别完成 45,972 和 44,893 次领取、续租与提交，逐条对账通过。完整的 3 进程、12 Worker 在 120 秒发压后逐条核对了 8,559 次提交。**同规格 5 秒时限的早期测试曾出现 186 次调用错误**，不同机器负载下的失败轮次和复现条件见[持续负载](./sustained-load.md)。
+
+## 步骤 70–77 控制端和持续并发
+
+| 步骤 | 改动和验收条件 | 入口 |
+|---|---|---|
+| 70 | 分别量取本地排队、取连接和开事务、绑定授权、筛选、裁决、业务加载、写入、提交。按 30 秒窗口检查整池持续推进，逐条对账 | [会话压测](../postgres/integration/sustained_test.go)、[进程压测](../postgres/integration/process_load_test.go) |
+| 71 | 慢采样、维护、授权和云调用等待期间响应稳定心跳。抢占、容量变化、命令变化仍串行核对 | [池循环](../engine/traffic.go)、[阻塞测试](../engine/runtime_test.go) |
+| 72 | 常驻注册和离开合并提交，失败不发布。常驻池免采购采样，混合池从同一需求快照复用占用，销毁前复核 | [调度](../engine/schedule.go) |
+| 73 | 按 Worker 索引比较相邻授权。独立会话只解码已验证的单份授权，始终读取实时占用和数据库时钟 | [复核](../task/review.go)、[投影](../postgres/pgqueue/internal/txqueue/lanes.go) |
+| 74 | 合并任务、尝试和请求写入。单路由复核按新旧授权分别计算行数上界，全量聚合限制并行内存 | [存储](../postgres/pgqueue/internal/txqueue/storage.go)、[查询](../postgres/pgqueue/single.go) |
+| 75 | 显式启用独立额度并行、单行业务提交。共享配额和混合池保留整池裁决。默认业务写回继续使用可串行化事务 | [并发测试](../postgres/integration/lanes_test.go)、[混合池](../postgres/integration/concurrency_test.go) |
+| 76 | 已有表 Worker 继承表路由，腾讯云候选和模板一起声明，模块组合独立构建 | [业务示例](../postgres/examples/embedded/worker.go)、[云绑定](../provider/tencent/cvm/binding.go) |
+| 77 | 提供重试降级建议、管理提交回执自动查证、存量批量接管。验证冲突、回滚和同号重放 | [管理回执与接管](../postgres/integration/receipt_test.go) |
+
+Linux amd64 在 PostgreSQL 16.15 上执行三个模块的普通测试和竞态检测，各通过 216 个顶层测试。两轮都只跳过付费腾讯云用例 `TestLiveSingleSpot`。独立模块构建、GORM 宿主、`go vet` 和格式检查通过。100 万行、10 分钟的 500 个完整 Worker 复测完成 239,342 笔，双连接池 500 个竞价会话完成 196,019 笔。双池领取 P99 为 2.44 秒，仍超过 2 秒目标。两个最终场景各测一次，尚未验证三次独立重复的稳定上限。
+
+压测条件、失败轮次和指标口径见[持续并发验证](./sustained-load.md)。数据库升级与可选并行路径的约束见[任务源](./task-sources.md)。
+
 ## 每批如何验收
 
 在仓库根目录执行。数据库用例需要将 `YOMI_SPOT_TEST_DSN` 设置为指向独立测试库的连接串，账号需能创建和删除自己的 schema、表、函数和触发器。未设置时数据库用例跳过，不能据此认定第三阶段通过。
@@ -157,6 +281,10 @@ go run ./examples/minimal
 go run ./examples/mixed
 go test -count=1 -v ./deploy ./provider/tencent/guest ./provider/tencent/cvm/...
 go test -count=1 -v ./postgres/integration
+go test -count=1 -v -run 'TestSparseBacklog|TestLargeBacklogConcurrentClaims|TestSingleRoute' ./postgres/integration
+go test -count=1 -v -run 'TestShutdown|TestForcedShutdown|TestManaged|TestManagementUnknown|TestAttemptHistory|TestArtifactPublication|TestSustainedClaims' ./postgres/integration
+go test -count=1 -v -run 'TestWorkerProcessLoad|TestMixedPriorityAcrossPools|TestIndependentAttempts|TestSlowFinish|TestReceipt|TestPreflight|TestIdleWatch|TestClaimRefresh' ./postgres/integration
+go test -count=1 -tags='gormcheck modulecheck' ./integration
 go test -run '^$' -bench BenchmarkMappedSample -benchmem -benchtime=5x ./postgres/integration
 go test -count=1 ./... ./postgres/... ./provider/tencent/cvm/...
 go vet ./... ./postgres/... ./provider/tencent/cvm/...

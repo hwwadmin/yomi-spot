@@ -65,3 +65,9 @@ type TypeLimit struct {
 	Type     TaskType
 	MaxSlots int
 }
+
+// Identity 是宿主认证后的身份，禁止从未核实的 Worker 消息直接构造。
+type Identity struct {
+	Principal string
+	Instance  *InstanceID
+}

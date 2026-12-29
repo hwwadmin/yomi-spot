@@ -84,3 +84,24 @@ func TestMetadataFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDeploymentID(t *testing.T) {
+	for _, tc := range []struct {
+		code       int
+		body, want string
+	}{{200, "v1.0-4\n", "v1.0-4"}, {200, "../x", ""}, {200, "a\nb", ""}, {200, strings.Repeat("a", 129), ""}, {404, "v1", ""}, {302, "v1", ""}} {
+		g, err := New(Config{Client: transport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() != "http://metadata.tencentyun.com/latest/user-data" {
+				t.Fatal(r.URL)
+			}
+			return &http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := g.DeploymentID(t.Context())
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Fatal(got, err)
+		}
+	}
+}

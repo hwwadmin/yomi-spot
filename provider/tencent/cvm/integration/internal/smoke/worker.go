@@ -3,6 +3,7 @@ package smoke
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -10,18 +11,21 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/controlhttp"
 	"github.com/hwwadmin/yomi-spot/deploy"
 	"github.com/hwwadmin/yomi-spot/protocol"
+	"github.com/hwwadmin/yomi-spot/provider/tencent/guest"
 	"github.com/hwwadmin/yomi-spot/task"
 	"github.com/hwwadmin/yomi-spot/worker"
 )
 
 // NodeConfig 由联调镜像提供，客户端证书按实例签发。没有云资源操作凭据。
-type NodeConfig struct{ Controller, CA, Cert, Key string }
+type NodeConfig struct {
+	Controller, CA, Cert, Key string
+	PublicKey                 ed25519.PublicKey
+}
 
 type remote struct {
 	url    string
@@ -64,29 +68,16 @@ func (c remote) Release(ctx context.Context, r task.Execution) (v task.Decision,
 }
 
 // Run 装配真实 Worker 骨架。控制和任务端点仅用于这次联调。
-func Run(ctx context.Context, c NodeConfig, g worker.Guest) error {
+func Run(ctx context.Context, c NodeConfig, g *guest.Guest) error {
 	path, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	path, err = filepath.EvalSymlinks(path)
+	release, err := g.DeploymentID(ctx)
 	if err != nil {
 		return err
 	}
-	manifest, err := os.ReadFile(filepath.Join(filepath.Dir(path), "release.json"))
-	if err != nil {
-		return err
-	}
-	var d deploy.Deployment
-	if json.Unmarshal(manifest, &d) != nil {
-		return errRelease
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	err = d.Artifact.Verify(f)
-	f.Close()
+	artifact, err := deploy.InstalledArtifact(path, deploy.InstallConfig{DeploymentID: release, PublicKey: c.PublicKey, Versions: protocol.Versions{Min: 1, Max: 1}, Routes: []protocol.Route{Route}})
 	if err != nil {
 		return err
 	}
@@ -115,23 +106,11 @@ func Run(ctx context.Context, c NodeConfig, g worker.Guest) error {
 	if err != nil {
 		return err
 	}
-	report := deploy.Report{DeploymentID: d.Artifact.Build.DeploymentID, Stage: deploy.Starting, ObservedAt: time.Now(), Instance: id}
-	// 平台标签和归属建立可能略晚于操作系统启动。
-	for {
-		call, cancel := context.WithTimeout(ctx, 3*time.Second)
-		err = api.post(call, "/starting", report, new(bool))
-		cancel()
-		if err == nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-	}
+	report := deploy.Report{DeploymentID: artifact.Build.DeploymentID, Stage: deploy.Starting, ObservedAt: time.Now(), Instance: id}
+	// 进度是尽力上报。注册阶段由 SDK 等待云端归属可核实。
+	_ = control.ReportDeployment(ctx, report)
 	return worker.New().Run(ctx, worker.Bindings{
-		Config:  worker.Config{Pool: Pool, Source: protocol.Spot, Build: d.Artifact.Build, Features: d.Artifact.Features, Timing: worker.Timing{HeartbeatInterval: 250 * time.Millisecond}},
+		Config:  worker.Config{Pool: Pool, Source: protocol.Spot, Build: artifact.Build, Features: artifact.Features, Timing: worker.Timing{HeartbeatInterval: 250 * time.Millisecond}},
 		Control: control, Tasks: api, Guest: g,
 		Module: worker.Module{Check: func(ctx context.Context) (worker.Health, error) {
 			return worker.Health{Ready: ctx.Err() == nil}, ctx.Err()

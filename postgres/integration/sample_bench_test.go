@@ -12,7 +12,7 @@ import (
 
 // 计时包含真实只读事务、候选筛选与汇总，不计迁移和造数。
 func BenchmarkMappedSample(b *testing.B) {
-	for _, n := range []int{0, 1000, 10000} {
+	for _, n := range []int{0, 1000, 10000, 100000} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			ctx := b.Context()
 			db := connect(b)

@@ -15,9 +15,8 @@ var (
 	errFacts = errors.New("incomplete or conflicting dispatch facts")
 )
 
-// BindReview 将授权提议和控制权截止时间绑定到一次复核。window 为零时只分配，不检测停滞。
-func BindReview(request AdmissionRequest, validUntil time.Time, window time.Duration) ReviewFunc {
-	next := request.Allocation
+// Clone 返回独立副本，供分配事务与回调使用。
+func (next Allocation) Clone() Allocation {
 	next.Grants = slices.Clone(next.Grants)
 	for i, g := range next.Grants {
 		a := &next.Grants[i].Allowance
@@ -32,6 +31,12 @@ func BindReview(request AdmissionRequest, validUntil time.Time, window time.Dura
 	next.RetryDelays = slices.Clone(next.RetryDelays)
 	next.RouteQuotas = slices.Clone(next.RouteQuotas)
 	next.Finishing = slices.Clone(next.Finishing)
+	return next
+}
+
+// BindReview 将授权提议和控制权截止时间绑定到一次复核。window 为零时只分配，不检测停滞。
+func BindReview(request AdmissionRequest, validUntil time.Time, window time.Duration) ReviewFunc {
+	next := request.Allocation.Clone()
 	conditions := slices.Clone(request.IfStalled)
 	return func(f DispatchFacts) (AdmissionPlan, error) {
 		old := f.Allocation
@@ -62,7 +67,7 @@ func BindReview(request AdmissionRequest, validUntil time.Time, window time.Dura
 		if err != nil {
 			return AdmissionPlan{}, err
 		}
-		return AdmissionPlan{Install: install, ValidUntil: earlier(validUntil, r.until), Version: f.Version, Reservations: r.waiting, Stalled: r.stalled}, nil
+		return AdmissionPlan{Independent: window == 0 || !slices.ContainsFunc(next.Grants, func(g Grant) bool { return g.Session.Worker.Source == protocol.Resident }), Install: install, ValidUntil: earlier(validUntil, r.until), Version: f.Version, Reservations: r.waiting, Stalled: r.stalled}, nil
 	}
 }
 
@@ -98,8 +103,18 @@ func validTransition(old, next Allocation) bool {
 		return old.SpotQuota == next.SpotQuota && (old.RetryDelays == nil) == (next.RetryDelays == nil) && slices.Equal(old.RetryDelays, next.RetryDelays) && maps.EqualFunc(old.RetryByCode, next.RetryByCode, slices.Equal[[]time.Duration]) &&
 			slices.Equal(old.RouteQuotas, next.RouteQuotas) && slices.Equal(old.Finishing, next.Finishing) && slices.EqualFunc(old.Grants, next.Grants, equalGrant)
 	}
+	previous := make(map[protocol.WorkerID]*Grant, len(old.Grants))
+	for i := range old.Grants {
+		previous[old.Grants[i].Session.Worker] = &old.Grants[i]
+	}
 	for _, g := range next.Grants {
-		prev := grantFor(old, g.Session)
+		prev := previous[g.Session.Worker]
+		if prev != nil && prev.Session != g.Session {
+			if g.Session.Generation <= prev.Session.Generation {
+				return false
+			}
+			prev = nil
+		}
 		if g.Version != next.ID {
 			// 未变条目必须在紧邻的旧快照中仍然有效，不能重用已撤销的条目版本。
 			if prev == nil || !equalGrant(*prev, g) {
@@ -107,11 +122,6 @@ func validTransition(old, next Allocation) bool {
 			}
 		} else if prev != nil && g.CommandVersion <= prev.CommandVersion {
 			return false
-		}
-		for _, p := range old.Grants {
-			if p.Session.Worker == g.Session.Worker && g.Session != p.Session && g.Session.Generation <= p.Session.Generation {
-				return false
-			}
 		}
 	}
 	return true
@@ -153,7 +163,7 @@ func validAllocation(a Allocation) bool {
 		budget -= n
 	}
 	budget = a.SpotQuota
-	seen := make(map[protocol.WorkerID]bool)
+	seen := make(map[protocol.WorkerID]bool, len(a.Grants)+len(a.Finishing))
 	var common []protocol.Route
 	heterogeneous, activeSpot := false, false
 	for _, g := range a.Grants {
@@ -212,6 +222,9 @@ func validAllocation(a Allocation) bool {
 }
 
 func counts(usages []protocol.RouteUsage) (map[protocol.Route]int, bool) {
+	if len(usages) == 0 {
+		return nil, true
+	}
 	out := make(map[protocol.Route]int, len(usages))
 	for _, u := range usages {
 		if _, ok := out[u.Route]; ok || !matching.ValidRoute(u.Route) || u.Slots < 0 {

@@ -43,6 +43,20 @@ func TestFailureDecisions(t *testing.T) {
 	}
 }
 
+func TestRejectedWriteDoesNotConsumeBudget(t *testing.T) {
+	for decision, terminal := range map[WriteResult]task.Outcome{Superseded: "", RowCanceled: task.Canceled, AlreadyDone: task.Succeeded} {
+		var j txqueue.Job
+		j.FailureCount = 2
+		r := TableResult[[]byte]{Outcome: task.Retryable, FailureCount: 3, RetryAt: time.Now().Add(time.Hour)}
+		if err := applyWrite(&j, r, decision, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if j.FailureCount != 2 || !j.RetryAt.IsZero() || (j.Terminal != nil) != (terminal != "") || j.Terminal != nil && j.Terminal.Outcome != terminal {
+			t.Fatal(decision, j)
+		}
+	}
+}
+
 func TestCandidateTimeAndRouting(t *testing.T) {
 	now := time.Unix(100, 0)
 	var v view

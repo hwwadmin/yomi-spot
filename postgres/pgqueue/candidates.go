@@ -29,9 +29,11 @@ const (
 
 type view struct {
 	purpose        readPurpose
+	prefix         int
 	ranges         []task.ReadyRange
 	groups         []task.GroupDemand
 	ready, expired []txqueue.Job
+	pick           func(context.Context, int64) (txqueue.Job, error)
 	active         []txqueue.Attempt
 	types          []protocol.TaskType
 }
@@ -95,8 +97,16 @@ func (v *view) consider(j txqueue.Job, eligible bool, now time.Time) error {
 	return nil
 }
 
-func (q *queue) read(ctx context.Context, t *txqueue.Tx, purpose readPurpose) (view, error) {
+func (q *queue) read(ctx context.Context, t *txqueue.Tx, purpose readPurpose, next ...task.Allocation) (view, error) {
 	v := view{purpose: purpose}
+	if q.table != nil && q.table.UniqueCandidates && len(q.routes) == 1 && (purpose == claimRows || purpose == reviewRows && len(next) == 1) {
+		v.prefix, _ = claimPrefix(t, next...)
+	}
+	// Maintain 已在同一事务中核对并清理尝试。过期筛选只使用各行的 ActiveID。
+	if purpose == expireRows && q.table != nil {
+		err := q.candidates(ctx, t, &v)
+		return v, err
+	}
 	attempts, err := t.Active(ctx)
 	if err != nil {
 		return v, err
@@ -180,30 +190,72 @@ func projection(cols []*sql.ColumnType, multi bool) (string, error) {
 	return strings.Join(parts, ","), nil
 }
 
+// 每份绑定只保留最近一次显式投影的 SQL 摘要及校验后的固定字段。
+// 通配符可能随表结构改变。候选、绑定参数和裁决结果始终重新读取。
+type candidateColumns struct {
+	key, fields string
+	hasDeadline bool
+}
+
+func (q *queue) fields(ctx context.Context, t *txqueue.Tx, base string, args []any) (*candidateColumns, error) {
+	cacheable := !strings.Contains(base, "*")
+	var key string
+	if cacheable {
+		key = digest([]byte(base))
+		if prev := q.columns.Load(); prev != nil && prev.key == key {
+			return prev, nil
+		}
+	}
+	rows, err := t.QueryContext(ctx, "SELECT *"+base+" LIMIT 0", args...)
+	if err != nil {
+		return nil, err
+	}
+	cols, err := rows.ColumnTypes()
+	closeErr := rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	fields, err := projection(cols, len(q.routes) > 1)
+	if err != nil {
+		return nil, err
+	}
+	c := &candidateColumns{key: key, fields: fields, hasDeadline: slices.ContainsFunc(cols, func(col *sql.ColumnType) bool { return col.Name() == "deadline" })}
+	if cacheable {
+		q.columns.Store(c)
+	}
+	return c, nil
+}
+
 func (q *queue) candidates(ctx context.Context, t *txqueue.Tx, v *view) error {
 	query, err := q.table.List(ctx, t.Ref)
 	if err != nil {
 		return err
 	}
 	base := " FROM (" + strings.TrimSuffix(strings.TrimSpace(query.SQL), ";") + "\n) AS c"
-	rows, err := t.QueryContext(ctx, "SELECT *"+base+" LIMIT 0", query.Args...)
+	fields, err := q.fields(ctx, t, base, query.Args)
 	if err != nil {
 		return err
 	}
-	cols, err := rows.ColumnTypes()
-	rows.Close()
-	if err != nil {
-		return err
+	// 未声明 deadline 的业务表不可能有待过期行，维护周期无需反复聚合整个候选集。
+	if v.purpose == expireRows && !fields.hasDeadline {
+		return nil
 	}
-	fields, err := projection(cols, len(q.routes) > 1)
-	if err != nil {
-		return err
-	}
-	// 游标在本次事务结束时自动销毁，所有页及辅助表使用同一个快照。
 	args := append(slices.Clone(query.Args), t.Key)
-	stmt := "DECLARE spot_rows NO SCROLL CURSOR FOR SELECT " + fields + ",j.data" + base +
+	source := "SELECT " + fields.fields + ",j.data" + base +
 		" LEFT JOIN " + t.Schema + ".jobs j ON j.pool=$" + fmt.Sprint(len(args)) + " AND j.task_id=c.task_id" +
-		` WHERE j.terminal IS NOT TRUE ORDER BY priority DESC,ready_at ASC NULLS FIRST,c.task_id COLLATE "C"`
+		" WHERE j.terminal IS NOT TRUE"
+	if len(q.routes) == 1 {
+		if v.prefix > 0 {
+			// 保留业务索引顺序，按主键探测前缀。避免随 jobs 增长切换到全量哈希连接。
+			source = "SELECT " + fields.fields + ",j.data" + base + " LEFT JOIN LATERAL (SELECT terminal,data FROM " + t.Schema + ".jobs WHERE pool=$" + fmt.Sprint(len(args)) + " AND task_id=c.task_id OFFSET 0) j ON true WHERE j.terminal IS NOT TRUE"
+		}
+		return q.singleRoute(ctx, t, v, source, args)
+	}
+	// 多路由需要保留各路由交错的顺序。
+	stmt := "DECLARE spot_rows NO SCROLL CURSOR FOR " + source + ` ORDER BY priority DESC,ready_at ASC NULLS FIRST,c.task_id COLLATE "C"`
 	if _, err = t.ExecContext(ctx, stmt, args...); err != nil {
 		return err
 	}

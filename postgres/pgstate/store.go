@@ -6,7 +6,6 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
-	"github.com/hwwadmin/yomi-spot/internal/snapshot"
 	"strconv"
 	"time"
 
@@ -161,7 +160,7 @@ func (s *store) Commit(ctx context.Context, c state.Change) (uint64, error) {
 				return ErrConflict
 			}
 		}
-		snapshot.Apply(&snap, c)
+		snap.Apply(c)
 		for _, event := range c.Events {
 			data, err := json.Marshal(event)
 			if err != nil {

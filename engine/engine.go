@@ -33,6 +33,8 @@ type Retirement struct {
 // Dependencies 由宿主显式构造，存储更换需先等本次 Run 结束。
 type Dependencies struct {
 	Store state.Store
+	// Events 可选，非阻塞投递。宿主应在 Run 返回后关闭通道。
+	Events chan<- Event
 }
 
 // Control 由宿主已鉴权的通信入口调用。每次都须核对身份与消息所属范围，
@@ -45,7 +47,4 @@ type Control interface {
 }
 
 // Identity 由宿主独立核验。常驻绑定 Principal，竞价另核对完整实例身份。
-type Identity struct {
-	Principal string
-	Instance  *protocol.InstanceID
-}
+type Identity = protocol.Identity

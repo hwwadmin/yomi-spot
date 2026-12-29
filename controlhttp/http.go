@@ -2,27 +2,31 @@
 package controlhttp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
-	"time"
 
 	"github.com/hwwadmin/yomi-spot/deploy"
-	"github.com/hwwadmin/yomi-spot/engine"
+	"github.com/hwwadmin/yomi-spot/internal/httpjson"
 	"github.com/hwwadmin/yomi-spot/protocol"
 )
 
-const maxMessage = 1 << 20
+const maxMessage = httpjson.MaxMessage
 
-var errControl = errors.New("control request rejected")
+var errControl = httpjson.ErrRejected
+
+// 只依赖传输协议，Worker 客户端无需引入调度器。
+type endpoint interface {
+	Register(context.Context, protocol.Identity, protocol.Registration) (protocol.Registered, error)
+	Heartbeat(context.Context, protocol.Identity, protocol.Heartbeat) (protocol.Command, error)
+	Leave(context.Context, protocol.Identity, protocol.Departure) error
+	ReportDeployment(context.Context, protocol.Identity, deploy.Report) error
+}
 
 // Handler 只接收控制消息。请在认证中间件后挂载，identity 必须从已验证的凭据派生身份。
-func Handler(control engine.Control, identity func(*http.Request) (engine.Identity, error)) http.Handler {
+func Handler(control endpoint, identity func(*http.Request) (protocol.Identity, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -82,68 +86,26 @@ func Handler(control engine.Control, identity func(*http.Request) (engine.Identi
 }
 
 // Client 可直接作为 worker.Control。只借用宿主认证客户端，不读取证书或配置。
-type Client struct {
-	base string
-	http *http.Client
-}
+type Client struct{ transport *httpjson.Client }
 
 func NewClient(endpoint string, c *http.Client) (*Client, error) {
-	u, err := url.Parse(endpoint)
-	if c == nil || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errControl
-	}
-	client := *c
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if client.Timeout == 0 {
-		client.Timeout = 10 * time.Second
-	}
-	return &Client{strings.TrimRight(endpoint, "/"), &client}, nil
-}
-func (c *Client) post(ctx context.Context, path string, in, out any) error {
-	data, err := json.Marshal(in)
-	if err != nil || len(data) > maxMessage {
-		return errControl
-	}
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(data))
+	client, err := httpjson.NewClient(endpoint, c)
 	if err != nil {
-		return errControl
+		return nil, err
 	}
-	r.Header.Set("Content-Type", "application/json")
-	res, err := c.http.Do(r)
-	if err != nil {
-		return protocol.ErrUnavailable
-	}
-	defer res.Body.Close()
-	switch res.StatusCode {
-	case http.StatusGone:
-		if path == "/heartbeat" {
-			return protocol.ErrRegisterRequired
-		}
-		return errControl
-	case http.StatusOK:
-		data, err := io.ReadAll(io.LimitReader(res.Body, maxMessage+1))
-		if err != nil || len(data) > maxMessage || json.Unmarshal(data, out) != nil {
-			return protocol.ErrUnavailable
-		}
-		return nil
-	default:
-		if res.StatusCode >= 500 || res.StatusCode == 429 {
-			return protocol.ErrUnavailable
-		}
-		return errControl
-	}
+	return &Client{client}, nil
 }
 func (c *Client) Register(ctx context.Context, r protocol.Registration) (v protocol.Registered, err error) {
-	err = c.post(ctx, "/register", r, &v)
+	err = c.transport.Post(ctx, "/register", r, &v)
 	return
 }
 func (c *Client) Heartbeat(ctx context.Context, r protocol.Heartbeat) (v protocol.Command, err error) {
-	err = c.post(ctx, "/heartbeat", r, &v)
+	err = c.transport.Post(ctx, "/heartbeat", r, &v)
 	return
 }
 func (c *Client) Leave(ctx context.Context, d protocol.Departure) error {
-	return c.post(ctx, "/leave", d, &struct{}{})
+	return c.transport.Post(ctx, "/leave", d, &struct{}{})
 }
 func (c *Client) ReportDeployment(ctx context.Context, d deploy.Report) error {
-	return c.post(ctx, "/deployment", d, &struct{}{})
+	return c.transport.Post(ctx, "/deployment", d, &struct{}{})
 }

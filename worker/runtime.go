@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"errors"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -16,10 +15,55 @@ import (
 
 type runtime struct {
 	mu       sync.Mutex
-	running  bool
+	run      *runState
 	offer    protocol.Offer
 	tuning   Tuning
 	executor *execution.Executor
+}
+
+// 每次 Run 独占一个完成信号，上一轮的超时不能取消下一轮。
+type runState struct {
+	shutdown chan struct{}
+	done     chan struct{}
+	cancel   context.CancelCauseFunc
+	err      error
+}
+
+var errStoppedBeforeSession = errors.New("stopped before worker session")
+
+func (w *runtime) requestStop(target *runState) *runState {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r := w.run
+	if r == nil || target != nil && target != r {
+		return nil
+	}
+	select {
+	case <-r.shutdown:
+	default:
+		if w.executor != nil {
+			w.executor.Drain()
+		} else {
+			// 准备或注册阶段还没有执行，停止等待并走 Run 的清理路径。
+			r.cancel(errStoppedBeforeSession)
+		}
+		close(r.shutdown)
+	}
+	return r
+}
+
+func (w *runtime) Shutdown(ctx context.Context) error {
+	r := w.requestStop(nil)
+	if r == nil {
+		return nil
+	}
+	select {
+	case <-r.done:
+		return r.err
+	case <-ctx.Done():
+		r.cancel(ctx.Err())
+		return ctx.Err()
+	}
 }
 
 // New 创建可嵌入业务进程的 Worker。不同 Run 使用不同启动标识。
@@ -28,7 +72,7 @@ func New() Worker { return &runtime{} }
 var errConfig = errors.New("invalid worker bindings")
 
 func normalize(t Tuning) (Tuning, error) {
-	if t.Slots < 0 || t.MaxPrefetch < 0 || t.ClaimTimeout < 0 || t.CommitTimeout < 0 || t.CollectInterval < 0 || t.MaxMetrics < 0 {
+	if t.Slots < 0 || t.MaxPrefetch < 0 || t.ClaimTimeout < 0 || t.CommitTimeout < 0 || t.CollectInterval < 0 || t.ProgressInterval < 0 || t.MaxMetrics < 0 {
 		return t, errConfig
 	}
 	if t.Slots == 0 {
@@ -51,7 +95,7 @@ func normalize(t Tuning) (Tuning, error) {
 }
 
 func limits(t Tuning) execution.Limits {
-	return execution.Limits{Slots: t.Slots, Types: t.TypeLimits, MaxPrefetch: t.MaxPrefetch, ClaimTimeout: t.ClaimTimeout, CommitTimeout: t.CommitTimeout}
+	return execution.Limits{Slots: t.Slots, Types: t.TypeLimits, MaxPrefetch: t.MaxPrefetch, ClaimTimeout: t.ClaimTimeout, CommitTimeout: t.CommitTimeout, ProgressInterval: t.ProgressInterval}
 }
 
 func (w *runtime) Update(t Tuning) error {
@@ -61,7 +105,7 @@ func (w *runtime) Update(t Tuning) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !w.running {
+	if w.run == nil {
 		return errors.New("worker is not running")
 	}
 	seen := map[protocol.TaskType]bool{}
@@ -89,8 +133,14 @@ func (w *runtime) current() (protocol.Offer, Tuning) {
 }
 
 func timing(t Timing) (Timing, error) {
-	if t.PrepareTimeout < 0 || t.CheckTimeout < 0 || t.CleanupTimeout < 0 || t.ControlTimeout < 0 || t.HeartbeatInterval < 0 || t.InterruptionInterval < 0 || t.RenewBefore < 0 || t.DrainTimeout < 0 || t.CollectTimeout < 0 {
+	if t.DrainBeforeExpiry < 0 {
+		return Timing{}, errConfig
+	}
+	if t.RegistrationTimeout < 0 || t.PrepareTimeout < 0 || t.CheckTimeout < 0 || t.CleanupTimeout < 0 || t.ControlTimeout < 0 || t.HeartbeatInterval < 0 || t.InterruptionInterval < 0 || t.RenewBefore < 0 || t.DrainTimeout < 0 || t.CollectTimeout < 0 {
 		return t, errConfig
+	}
+	if t.RegistrationTimeout == 0 {
+		t.RegistrationTimeout = 10 * time.Minute
 	}
 	if t.PrepareTimeout == 0 {
 		t.PrepareTimeout = 30 * time.Second
@@ -123,14 +173,32 @@ func timing(t Timing) (Timing, error) {
 }
 
 func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
+	return w.runWorker(ctx, b, nil, 0)
+}
+
+// RunManaged 将宿主取消转换为一次优雅停机。宽限到期后强制取消，
+// 始终等运行和清理结束才返回。适用于只提供单个运行上下文的宿主。
+func RunManaged(host context.Context, b Bindings, grace time.Duration) error {
+	if grace <= 0 {
+		return errConfig
+	}
+	if err := host.Err(); err != nil {
+		return err
+	}
+	return new(runtime).runWorker(context.WithoutCancel(host), b, host, grace)
+}
+
+var errGraceExpired = errors.New("worker shutdown grace expired")
+
+func (w *runtime) runWorker(ctx context.Context, b Bindings, host context.Context, grace time.Duration) (result error) {
 	c := b.Config
 	t, err := timing(c.Timing)
-	if err != nil || b.Tasks == nil || b.Control == nil || c.Pool.Name == "" || c.Pool.Namespace == "" || c.Source != protocol.Resident && c.Source != protocol.Spot ||
+	if err != nil || (c.CreateWorkRoot || c.MinFreeBytes > 0) && c.WorkRoot == "" || b.Tasks == nil || b.Control == nil || c.Pool.Name == "" || c.Pool.Namespace == "" || c.Source != protocol.Resident && c.Source != protocol.Spot ||
 		c.Source == protocol.Resident && c.ResidentID == "" || c.Source == protocol.Spot && (b.Guest == nil || c.ResidentID != "") {
 		return errConfig
 	}
 	if !b.ValidUntil.IsZero() {
-		if !time.Now().Before(b.ValidUntil) {
+		if !time.Now().Before(b.ValidUntil.Add(-t.DrainBeforeExpiry)) {
 			return errConfig
 		}
 		var cancel context.CancelFunc
@@ -156,26 +224,53 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 		return errConfig
 	}
 	w.mu.Lock()
-	if w.running {
+	if w.run != nil {
 		w.mu.Unlock()
 		return errors.New("worker already running")
 	}
-	w.running = true
+	ctx, cancel := context.WithCancelCause(ctx)
+	r := &runState{shutdown: make(chan struct{}), done: make(chan struct{}), cancel: cancel}
+	w.run = r
 	w.offer = protocol.Offer{Types: types}
 	w.mu.Unlock()
+	if host != nil {
+		stop := context.AfterFunc(host, func() {
+			if w.requestStop(r) == nil {
+				return
+			}
+			timer := time.NewTimer(grace)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				r.cancel(errGraceExpired)
+			case <-r.done:
+			}
+		})
+		defer stop()
+	}
 	defer func() {
 		w.mu.Lock()
-		w.running = false
+		cancel(nil)
+		if context.Cause(ctx) == errGraceExpired {
+			result = errors.Join(context.DeadlineExceeded, result)
+		}
+		r.err = result
+		w.run = nil
 		w.executor = nil
 		w.offer = protocol.Offer{}
 		w.tuning = Tuning{}
+		close(r.done)
 		w.mu.Unlock()
 	}()
 	if err = w.Update(c.Tuning); err != nil {
 		return err
 	}
+	if t.DrainBeforeExpiry > 0 && !b.ValidUntil.IsZero() {
+		timer := time.AfterFunc(time.Until(b.ValidUntil.Add(-t.DrainBeforeExpiry)), func() { w.requestStop(r) })
+		defer timer.Stop()
+	}
 	// 抢占中的机器不能重新启动处理器。就绪前再查一次，覆盖较慢的准备和注册过程。
-	checkSpot := func() (*protocol.Interruption, error) {
+	checkSpot := func(ctx context.Context) (*protocol.Interruption, error) {
 		observer, ok := b.Guest.(InterruptionObserver)
 		if c.Source != protocol.Spot || !ok {
 			return nil, nil
@@ -191,7 +286,10 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 		}
 		return nil, nil
 	}
-	if _, err = checkSpot(); err != nil {
+	if _, err = checkSpot(ctx); err != nil {
+		if context.Cause(ctx) == errStoppedBeforeSession {
+			return nil
+		}
 		return err
 	}
 	if b.Module.Cleanup != nil {
@@ -210,8 +308,17 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 			err = call.Err()
 		}
 		cancel()
+		if context.Cause(ctx) == errStoppedBeforeSession {
+			return nil
+		}
 		if err != nil {
 			return errors.New("worker preparation failed")
+		}
+	}
+	if c.CreateWorkRoot {
+		if err := createRoot(c.WorkRoot); err != nil {
+			emit(b.Events, "workdir_create_failed", task.Execution{}, "")
+			return err
 		}
 	}
 	offer, _ := w.current()
@@ -232,34 +339,35 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 		call, cancel := context.WithTimeout(ctx, t.ControlTimeout)
 		id, err := b.Guest.Identity(call)
 		cancel()
+		if context.Cause(ctx) == errStoppedBeforeSession {
+			return nil
+		}
 		if err != nil || id.ID == "" {
 			return errors.New("instance identity unavailable")
 		}
 		reg.Instance = &id
 	}
 	for {
+		select {
+		case <-r.shutdown:
+			return nil
+		default:
+		}
 		reg.Offer, _ = w.current()
-		var registered protocol.Registered
-		for attempt := 0; ; attempt++ {
-			call, cancel := context.WithTimeout(ctx, t.ControlTimeout)
-			registered, err = b.Control.Register(call, reg)
-			cancel()
-			if err == nil {
-				break
-			}
-			if !errors.Is(err, protocol.ErrUnavailable) || attempt >= 4 {
-				return errors.New("worker registration failed")
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(min(t.HeartbeatInterval, (100*time.Millisecond)<<attempt)):
-			}
-			if _, err = checkSpot(); err != nil {
-				return err
-			}
+		registered, err := register(ctx, b.Control, t, reg, checkSpot)
+		if context.Cause(ctx) == errStoppedBeforeSession {
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 		err = w.session(ctx, b, t, reg, registered, handlers, checkSpot)
+		w.mu.Lock()
+		w.executor = nil
+		w.mu.Unlock()
+		if context.Cause(ctx) == errStoppedBeforeSession {
+			return nil
+		}
 		if !errors.Is(err, protocol.ErrRegisterRequired) {
 			return err
 		}
@@ -269,7 +377,38 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 	}
 }
 
-func (w *runtime) session(ctx context.Context, b Bindings, t Timing, reg protocol.Registration, registered protocol.Registered, handlers map[protocol.TaskType]Binding, checkSpot func() (*protocol.Interruption, error)) error {
+// 只有短暂不可用和单次请求超时可以重试。注册回执丢失后复用原请求。
+func register(ctx context.Context, control Control, t Timing, reg protocol.Registration, checkSpot func(context.Context) (*protocol.Interruption, error)) (protocol.Registered, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.RegistrationTimeout)
+	defer cancel()
+	for delay := 100 * time.Millisecond; ; delay = min(delay*2, 5*time.Second) {
+		if ctx.Err() != nil {
+			return protocol.Registered{}, ctx.Err()
+		}
+		call, stop := context.WithTimeout(ctx, t.ControlTimeout)
+		reply, err := control.Register(call, reg)
+		stop()
+		if ctx.Err() != nil {
+			return protocol.Registered{}, ctx.Err()
+		}
+		if err == nil {
+			return reply, nil
+		}
+		if !errors.Is(err, protocol.ErrUnavailable) && !errors.Is(err, context.DeadlineExceeded) {
+			return protocol.Registered{}, errors.New("worker registration failed")
+		}
+		select {
+		case <-ctx.Done():
+			return protocol.Registered{}, ctx.Err()
+		case <-time.After(min(delay, t.InterruptionInterval)):
+		}
+		if _, err = checkSpot(ctx); err != nil {
+			return protocol.Registered{}, err
+		}
+	}
+}
+
+func (w *runtime) session(ctx context.Context, b Bindings, t Timing, reg protocol.Registration, registered protocol.Registered, handlers map[protocol.TaskType]Binding, checkSpot func(context.Context) (*protocol.Interruption, error)) error {
 	c, offer := b.Config, reg.Offer
 	var err error
 	id := registered.Session
@@ -287,22 +426,51 @@ func (w *runtime) session(ctx context.Context, b Bindings, t Timing, reg protoco
 	}
 	defer stop()
 	run := func(ctx context.Context, x task.Execution, data []byte, report func(context.Context, task.Progress) error) task.Completion {
-		return handlers[x.Route.Type].invoke(ctx, c.WorkRoot, x, data, report)
+		return handlers[x.Route.Type].invoke(ctx, c.WorkRoot, x, data, report, b.Events)
 	}
 	w.mu.Lock()
 	e := execution.New(work, b.Tasks, run, limits(w.tuning), t.RenewBefore)
+	if b.Events != nil {
+		e.Observe = func(code string, x task.Execution, out task.Outcome) { emit(b.Events, code, x, out) }
+	}
 	w.executor = e
+	select {
+	case <-w.run.shutdown:
+		e.Drain()
+	default:
+	}
 	w.mu.Unlock()
 	state := lifecycle.State{ID: id, Mode: registered.Mode, Executor: e}
-	if b.Module.Check != nil {
+	needsDir := slices.ContainsFunc(b.Handlers, func(h Binding) bool { return h.NeedsWorkDir })
+	if needsDir || c.MinFreeBytes > 0 || b.Module.Check != nil {
 		state.Check = func(ctx context.Context) bool {
 			call, cancel := context.WithTimeout(ctx, t.CheckTimeout)
 			defer cancel()
+			state.ReasonCode = ""
+			if c.MinFreeBytes > 0 && !hasSpace(c.WorkRoot, c.MinFreeBytes) {
+				state.ReasonCode = "workdir_space"
+				return false
+			}
+			if needsDir {
+				if reason := probeRoot(c.WorkRoot); reason != "" {
+					state.ReasonCode = reason
+					emit(b.Events, reason, task.Execution{ID: task.ExecutionID{Session: id}}, "")
+					return false
+				}
+			}
+			if b.Module.Check == nil {
+				return call.Err() == nil
+			}
 			h, err := b.Module.Check(call)
+			if err != nil || call.Err() != nil {
+				state.ReasonCode = "check_failed"
+			} else if !h.Ready {
+				state.ReasonCode = h.ReasonCode
+			}
 			return err == nil && h.Ready && call.Err() == nil
 		}
 	}
-	if startupNotice, err := checkSpot(); err != nil {
+	if startupNotice, err := checkSpot(ctx); err != nil {
 		ack := protocol.Acknowledgement{Version: registered.Command.Version, ClaimsStopped: true, Drained: true}
 		seq := uint64(1)
 		if startupNotice != nil {
@@ -372,7 +540,7 @@ func (w *runtime) collect(ctx context.Context, m Module, t Timing, out chan<- []
 				if len(values) >= limits.MaxMetrics {
 					break
 				}
-				if len(v.Name) > 0 && len(v.Name) <= 64 && len(v.Unit) <= 32 && len(v.Aggregation) <= 32 && !math.IsNaN(v.Value) && !math.IsInf(v.Value, 0) {
+				if v.Valid() {
 					values = append(values, v)
 				}
 			}
@@ -430,6 +598,8 @@ func (w *runtime) control(ctx context.Context, b Bindings, s *lifecycle.State, t
 	var seq uint64
 	var idle time.Time
 	var interruption *protocol.Interruption
+	shutdown := w.run.shutdown
+	var drained <-chan struct{}
 	for {
 		if ctx.Err() != nil {
 			return seq, ctx.Err()
@@ -444,6 +614,9 @@ func (w *runtime) control(ctx context.Context, b Bindings, s *lifecycle.State, t
 			call, stop := context.WithTimeout(ctx, t.ControlTimeout)
 			idleOutside = externalIdle(call, b.Tasks, s.ID)
 			stop()
+		}
+		if shutdown == nil && s.Command.Intent == protocol.Run {
+			s.Healthy, s.ReasonCode = false, "local_shutdown"
 		}
 		msg := s.Heartbeat(ctx, seq, offer, idleOutside)
 		if msg.Applied.Drained {
@@ -489,6 +662,22 @@ func (w *runtime) control(ctx context.Context, b Bindings, s *lifecycle.State, t
 		select {
 		case <-ctx.Done():
 			return seq, ctx.Err()
+		case <-shutdown:
+			shutdown = nil
+			idle := make(chan struct{})
+			drained = idle
+			wg.Go(func() {
+				if s.Executor.WaitIdle(ctx) == nil {
+					close(idle)
+				}
+			})
+		case <-drained:
+			select {
+			case interruption = <-notices:
+				continue
+			default:
+				return seq, nil
+			}
 		case <-hb.C:
 		case interruption = <-notices:
 		}

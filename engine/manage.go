@@ -34,8 +34,13 @@ func (p *pool) create(ctx context.Context, c planner.Placement) error {
 			return err
 		}
 		p.pending[owner.NodeID] = capacity
-		res, _ := cloud.Create(ctx, provider.CreateRequest{Owner: owner, Scope: c.Scope, Candidate: choice.Spec, IdempotencyKey: op.IdempotencyKey, DeploymentID: op.LaunchedDeploymentID})
+		var res provider.Result
+		_ = p.waitIO(func() error {
+			res, _ = cloud.Create(ctx, provider.CreateRequest{Owner: owner, Scope: c.Scope, Candidate: choice.Spec, IdempotencyKey: op.IdempotencyKey, DeploymentID: op.LaunchedDeploymentID})
+			return nil
+		})
 		op.Status, op.RequestID, op.Failure, op.Attempts, op.UpdatedAt = res.Status, res.RequestID, res.Failure, 1, time.Now()
+		p.emit(Event{Code: "create", NodeID: n.Owner.NodeID, Status: res.Status, Failure: res.Failure})
 		if res.Status == provider.Rejected {
 			// 已经明确拒绝的操作不能逐轮重放。缺货可改选其他规格，其余错误先暂停这一范围。
 			op.CompletedAt = op.UpdatedAt
@@ -65,17 +70,50 @@ func (p *pool) terminate(ctx context.Context, n state.Node) error {
 	}
 	op := state.Operation{ID: protocol.NewID(), Kind: state.Terminate, NodeID: n.Owner.NodeID, Target: n.Instance, IdempotencyKey: protocol.NewID(), RegisteredAt: time.Now()}
 	n.Phase = state.Terminating
+	return p.sendTermination(ctx, n, op)
+}
+
+const maxTerminationAttempts = 4
+
+func terminationBlocked(op state.Operation) bool {
+	return op.Attempts >= maxTerminationAttempts || op.Status == provider.Rejected && (op.Failure == provider.InvalidParameters || op.Failure == provider.AccessDenied || op.Failure == provider.BillingDenied)
+}
+
+// 每次调用前持久化次数和下次查证时间，进程崩溃不会清空重试预算。
+func (p *pool) sendTermination(ctx context.Context, n state.Node, op state.Operation) error {
+	cloud := p.provider(n.Scope)
+	if cloud == nil || op.Attempts < 0 || op.Target == nil || n.Instance == nil || *op.Target != *n.Instance || op.NodeID != n.Owner.NodeID || op.Kind != state.Terminate || op.ID == "" {
+		return errOwnership
+	}
+	op.Attempts++
+	op.UpdatedAt = time.Now()
+	op.Status, op.Failure, op.RequestID = provider.Uncertain, "", ""
+	delay := 5 * time.Second << min(op.Attempts-1, 4)
+	op.RetryAt = op.UpdatedAt.Add(delay)
 	if err := p.commit(ctx, state.Change{Nodes: []state.Node{n}, Operations: []state.Operation{op}}); err != nil {
 		return err
 	}
-	cloud := p.provider(n.Scope)
-	if cloud == nil {
+	if !time.Now().Before(p.lease.ExpiresAt) {
 		return errOwnership
 	}
-	res, _ := cloud.Terminate(ctx, provider.TerminateRequest{Owner: n.Owner, Instance: *n.Instance, OperationID: op.ID})
-	op.Status, op.RequestID, op.Failure, op.Attempts, op.UpdatedAt = res.Status, res.RequestID, res.Failure, 1, time.Now()
-	if res.Status == provider.Confirmed {
-		n.Phase, n.EndedAt, n.Observed = state.Ended, time.Now(), provider.Released
+	var res provider.Result
+	err := p.waitIO(func() error {
+		var err error
+		res, err = cloud.Terminate(ctx, provider.TerminateRequest{Owner: n.Owner, Instance: *n.Instance, OperationID: op.ID})
+		return err
+	})
+	op.Status, op.RequestID, op.Failure, op.UpdatedAt = res.Status, res.RequestID, res.Failure, time.Now()
+	if op.Status == "" || err != nil && op.Status != provider.Rejected {
+		op.Status = provider.Uncertain
+	}
+	op.RetryAt = op.UpdatedAt.Add(max(delay, res.RetryAfter))
+	if op.Status == provider.Confirmed {
+		n.Phase, n.EndedAt, n.Observed = state.Ended, op.UpdatedAt, provider.Released
+		op.CompletedAt, op.RetryAt = op.UpdatedAt, time.Time{}
+	}
+	p.emit(Event{Code: "terminate", NodeID: n.Owner.NodeID, Status: op.Status, Failure: op.Failure})
+	if n.Phase != state.Ended && terminationBlocked(op) {
+		p.emit(Event{Code: "termination_attention", NodeID: n.Owner.NodeID, Failure: op.Failure})
 	}
 	return p.recordObservation(ctx, state.Change{Nodes: []state.Node{n}, Operations: []state.Operation{op}})
 }
@@ -86,16 +124,21 @@ func (e *runtime) Recycle(ctx context.Context, r RecycleRequest) error {
 			if n.Owner != r.Owner || n.Instance == nil || *n.Instance != r.Instance {
 				continue
 			}
-			id := protocol.WorkerID{Pool: r.Owner.Pool, ID: r.Owner.NodeID, Source: protocol.Spot}
-			m := p.members[id]
-			if m == nil || !m.alive(time.Now(), p.policy.HeartbeatTimeout) || m.Issued.Intent != protocol.Drain || m.Latest.Applied.Version != m.Issued.Version || !m.Latest.Applied.Drained {
+			if n.Phase == state.Terminating {
+				for _, op := range p.snapshot.Operations {
+					if op.NodeID == n.Owner.NodeID && op.Kind == state.Terminate && terminationBlocked(op) && !time.Now().Before(op.RetryAt) && p.verified(ctx, n, true) {
+						return p.sendTermination(ctx, n, op)
+					}
+				}
 				return errOwnership
 			}
-			if reader := p.deps.Queue.Occupancy; reader != nil {
-				active, err := reader.Active(ctx, m.ID)
-				if err != nil || len(active) > 0 {
-					return errOwnership
-				}
+			id := protocol.WorkerID{Pool: r.Owner.Pool, ID: r.Owner.NodeID, Source: protocol.Spot}
+			m := p.members[id]
+			if m == nil || !m.alive(time.Now(), p.policy.HeartbeatTimeout) || m.Issued.Intent != protocol.Drain || m.Latest.Applied.Version != m.Issued.Version || !m.Latest.Applied.ClaimsStopped || !m.Latest.Applied.Drained || !m.Latest.Occupied.Empty() {
+				return errOwnership
+			}
+			if !p.unoccupied(ctx, id, false) {
+				return errOwnership
 			}
 			if err := p.terminate(ctx, n); err != nil {
 				return err
@@ -118,6 +161,9 @@ func (e *runtime) SetIntent(ctx context.Context, t Target, intent protocol.Inten
 			id := rec.ID.Worker
 			m := p.members[id]
 			if m != nil && rec.ID == m.ID && (t.Source == "" || id.Source == t.Source) && (t.WorkerID == "" || id.ID == t.WorkerID) {
+				if id.Source == protocol.Spot && p.retiring(id.ID) && intent != protocol.Drain {
+					return errOwnership
+				}
 				rec.RequestedIntent = intent
 				changes = append(changes, rec)
 			}
@@ -131,6 +177,7 @@ func (e *runtime) SetIntent(ctx context.Context, t Target, intent protocol.Inten
 		for _, rec := range changes {
 			m := p.members[rec.ID.Worker]
 			m.intent, m.draining = intent, false
+			m.recheckAt, m.unackedSince, m.drainSince, m.timeoutReason = time.Time{}, time.Time{}, time.Time{}, ""
 			// 主动停领不依赖下一轮采样成功。恢复接单仍须完成授权复核。
 			if intent != protocol.Run {
 				m.Issued = p.desired(m, planner.Decision{})
@@ -143,13 +190,17 @@ func (e *runtime) SetIntent(ctx context.Context, t Target, intent protocol.Inten
 }
 
 func (e *runtime) SetScalingPaused(ctx context.Context, id protocol.Pool, paused bool) error {
-	return e.withPool(ctx, id, func(p *pool) error { p.paused = paused; p.nextReview = time.Time{}; return nil })
+	return e.withPool(ctx, id, func(p *pool) error {
+		next := p.snapshot.Pause
+		next.Scaling = paused
+		return p.recordPause(ctx, next)
+	})
 }
 
 func (p *pool) view() PoolView {
 	at := time.Now()
 	v := PoolView{Pool: p.lease.Pool, QueueScope: p.snapshot.QueueScope, QueueOperationID: p.snapshot.QueueOperationID, Revision: p.snapshot.Revision,
-		ObservedAt: at, ScalingPaused: p.paused, Blockers: slices.Clone(p.blockers)}
+		ObservedAt: at, ScalingPaused: p.snapshot.Pause.Scaling, ClaimsPaused: p.snapshot.Pause.Claims, Blockers: slices.Clone(p.blockers)}
 	cap := &v.Capacity
 	cap.ResidentRegistered = len(p.config.Residents)
 	if p.estimate != nil {
@@ -161,16 +212,28 @@ func (p *pool) view() PoolView {
 	for _, r := range p.config.Residents {
 		id := protocol.WorkerID{Pool: v.Pool, Source: protocol.Resident, ID: r.ID}
 		if p.members[id] == nil {
-			v.Workers = append(v.Workers, WorkerView{Worker: id, Phase: protocol.Offline})
+			v.Workers = append(v.Workers, WorkerView{Worker: id, Phase: protocol.Offline, Maintenance: p.maintained(id)})
 		}
 	}
 	for _, m := range p.ordered() {
 		sid := m.ID
-		w := WorkerView{Worker: sid.Worker, Session: &sid, Build: m.build, ClaimMode: m.Mode, Intent: m.Issued.Intent, Phase: protocol.Registering}
+		w := WorkerView{Metrics: slices.Clone(m.metrics), MetricsAt: m.metricsAt, Worker: sid.Worker, Session: &sid, Build: m.build, ClaimMode: m.Mode, Intent: m.Issued.Intent, Phase: protocol.Registering}
+		w.Maintenance = p.maintained(sid.Worker)
 		if h := m.Latest; h != nil {
+			w.ReasonCode = h.ReasonCode
+			if m.timeoutReason != "" {
+				w.ReasonCode = m.timeoutReason
+			}
 			w.Phase, w.Applied, w.Occupied, w.LastHeartbeatAt = h.Phase, h.Applied, h.Occupied, m.ReceivedAt
 			if !m.alive(at, p.policy.HeartbeatTimeout) {
 				w.Phase = protocol.Offline
+			}
+		}
+		if w.Phase == protocol.Paused {
+			if sid.Worker.Source == protocol.Resident {
+				cap.PausedResidentSlots += m.capacity.Slots
+			} else {
+				cap.PausedSpotSlots += m.capacity.Slots
 			}
 		}
 		if permit := m.Issued.Permit; permit != nil && at.Before(permit.ExpiresAt) && w.Phase == protocol.Ready {
@@ -193,15 +256,17 @@ func (p *pool) view() PoolView {
 		v.Workers = append(v.Workers, w)
 	}
 	for _, n := range p.snapshot.Nodes {
-		nv := NodeView{Owner: n.Owner, Phase: n.Phase, Observed: n.Observed, ObservedAt: n.ObservedAt, ReservedSlots: n.ReservedSlots, AnomalyCode: n.AnomalyCode}
-		if n.Instance != nil {
-			x := *n.Instance
-			nv.Instance = &x
+		if n.Phase == state.Ended {
+			v.EndedNodes++
 		}
-		if n.Deployment != nil {
-			r := *n.Deployment
-			nv.Deployment = &r
+	}
+	skip := v.EndedNodes - 16
+	for _, n := range p.snapshot.Nodes {
+		if n.Phase == state.Ended && skip > 0 {
+			skip--
+			continue
 		}
+		nv := p.nodeView(n)
 		if n.Phase != state.Ended {
 			cap.AllocatedSpotNodes++
 		}
@@ -211,6 +276,55 @@ func (p *pool) view() PoolView {
 		v.Nodes = append(v.Nodes, nv)
 	}
 	return v
+}
+
+func (p *pool) nodeView(n state.Node) NodeView {
+	nv := NodeView{ReservedAt: n.ReservedAt, EndedAt: n.EndedAt, Owner: n.Owner, Phase: n.Phase, Observed: n.Observed, ObservedAt: n.ObservedAt, ReservedSlots: n.ReservedSlots, AnomalyCode: n.AnomalyCode}
+	if n.Phase == state.Terminating {
+		for _, op := range p.snapshot.Operations {
+			if op.NodeID == n.Owner.NodeID && op.Kind == state.Terminate {
+				nv.TerminationAttempts, nv.RetryAt, nv.NeedsAttention = op.Attempts, op.RetryAt, terminationBlocked(op)
+			}
+		}
+	}
+	if n.Instance != nil {
+		x := *n.Instance
+		nv.Instance = &x
+	}
+	if n.Deployment != nil {
+		r := *n.Deployment
+		nv.Deployment = &r
+	}
+	return nv
+}
+
+func (e *runtime) NodeHistory(ctx context.Context, id protocol.Pool, before string, limit int) (page NodePage, err error) {
+	if limit < 1 || limit > 100 {
+		return page, errPool
+	}
+	err = e.withPool(ctx, id, func(p *pool) error {
+		found := before == ""
+		for i := len(p.snapshot.Nodes) - 1; i >= 0; i-- {
+			n := p.snapshot.Nodes[i]
+			if n.Phase != state.Ended {
+				continue
+			}
+			if !found {
+				found = n.Owner.NodeID == before
+				continue
+			}
+			if len(page.Nodes) == limit {
+				page.Next = page.Nodes[limit-1].Owner.NodeID
+				break
+			}
+			page.Nodes = append(page.Nodes, p.nodeView(n))
+		}
+		if !found {
+			return errPool
+		}
+		return nil
+	})
+	return
 }
 
 func (e *runtime) Inspect(ctx context.Context, id protocol.Pool) (v PoolView, err error) {
@@ -224,7 +338,7 @@ func (e *runtime) Preview(ctx context.Context, id protocol.Pool) (plan Plan, err
 		if err != nil {
 			return err
 		}
-		plan = Plan{SampleID: d.SampleID, Pool: id, Revision: p.snapshot.Revision, AsOf: time.Now(), Capacity: p.view().Capacity, Blockers: d.Blockers}
+		plan = Plan{ClaimsPaused: p.snapshot.Pause.Claims, ScalingPaused: p.snapshot.Pause.Scaling, SampleID: d.SampleID, Pool: id, Revision: p.snapshot.Revision, AsOf: time.Now(), Capacity: p.view().Capacity, Blockers: d.Blockers}
 		plan.Capacity.Estimate = estimate(d)
 		for _, x := range d.Create {
 			idx := slices.IndexFunc(plan.Purchases, func(r Purchase) bool { return x.Scope == r.Scope && x.CandidateKey == r.CandidateKey })

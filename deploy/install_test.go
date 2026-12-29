@@ -52,6 +52,23 @@ func TestImmutableInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	exe := filepath.Join(dest, Executable())
+	sig := filepath.Join(dest, "release.sig")
+	if err := os.Chmod(sig, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(sig); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstalledArtifact(exe, cfg); err == nil {
+		t.Fatal("unsigned installation accepted")
+	}
+	if err := Install(src, dest, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstalledArtifact(exe, cfg); err != nil {
+		t.Fatal(err)
+	}
 	prepare("replacement")
 	if Install(src, dest, cfg) == nil {
 		t.Fatal("overwrote immutable version")
@@ -59,5 +76,14 @@ func TestImmutableInstall(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(dest, Executable()))
 	if err != nil || string(got) != "original" {
 		t.Fatal(err, string(got))
+	}
+	if err := os.Chmod(exe, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("modified"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstalledArtifact(exe, cfg); err == nil {
+		t.Fatal("accepted changed program")
 	}
 }

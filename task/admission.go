@@ -43,6 +43,8 @@ type ReviewFunc func(DispatchFacts) (AdmissionPlan, error)
 // Reservations 为复核后的完整集合，Stalled 为仍满足超时条件的子集。
 // 超时本身不解除预留。引擎须按 IfStalled 发布更高版本，确认撤权才可补位。
 type AdmissionPlan struct {
+	// 无常驻停滞窗口或没有常驻参与时，允许任务源进一步证明额度可以独立核算。
+	Independent  bool
 	ValidUntil   time.Time // 由 SDK 绑定控制权期限和本次提议时效，存储提交前复核。
 	Version      string
 	Install      bool

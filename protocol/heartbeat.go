@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // Phase 表示进程实际阶段，与云实例生命周期分开。
 type Phase string
@@ -42,6 +45,18 @@ type Metric struct {
 	From        time.Time
 	Until       time.Time
 	Value       float64
+}
+
+// Valid 核对指标是否可通过控制通道传输。无效采样不影响 Worker 的正常心跳。
+func (v Metric) Valid() bool {
+	if v.Name == "" || len(v.Name) > 64 || len(v.Unit) > 32 || len(v.Aggregation) > 32 || math.IsNaN(v.Value) || math.IsInf(v.Value, 0) {
+		return false
+	}
+	if _, err := v.From.MarshalJSON(); err != nil {
+		return false
+	}
+	_, err := v.Until.MarshalJSON()
+	return err == nil
 }
 
 // Interruption 抢占已确认但没有明确截止时间时，Deadline 为零值。

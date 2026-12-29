@@ -15,7 +15,7 @@ func (e *executor) Renew(ctx context.Context, r task.Renewal) (task.Execution, t
 		return task.Execution{}, task.Unknown, errInvalid
 	}
 	var x task.Execution
-	_, err := e.q.run(ctx, sessionRef(r.Execution.ID.Session), true, func(ctx context.Context, t *txqueue.Tx) error {
+	_, err := e.q.execution(ctx, r.Execution.ID, txqueue.RenewLease, func(ctx context.Context, t *txqueue.Tx) error {
 		x = task.Execution{}
 		a, ok, err := authorized(ctx, t, r.Execution)
 		if err != nil || !ok || a.End != nil || !t.At.Before(a.Execution.ExpiresAt) {
@@ -27,7 +27,9 @@ func (e *executor) Renew(ctx context.Context, r task.Renewal) (task.Execution, t
 				return nil
 			}
 			a.LastRenewalID = r.RequestID
-			a.Execution.ExpiresAt = t.At.Add(e.q.lease)
+			if next := t.At.Add(e.q.lease); next.After(prior) {
+				a.Execution.ExpiresAt = next
+			}
 			if err = t.SaveAttempt(ctx, a); err != nil {
 				return err
 			}
@@ -66,7 +68,7 @@ func abandon(ctx context.Context, t *txqueue.Tx, a txqueue.Attempt, why txqueue.
 
 func (e *executor) Release(ctx context.Context, x task.Execution) (task.Decision, error) {
 	d := task.Lost
-	_, err := e.q.run(ctx, sessionRef(x.ID.Session), true, func(ctx context.Context, t *txqueue.Tx) error {
+	_, err := e.q.execution(ctx, x.ID, txqueue.UpdateAttempt, func(ctx context.Context, t *txqueue.Tx) error {
 		d = task.Lost
 		a, ok, err := authorized(ctx, t, x)
 		if err != nil || !ok {
@@ -159,14 +161,15 @@ func (q *queue) finalize(ctx context.Context, t *txqueue.Tx, j txqueue.Job, caus
 	w := Written
 	var err error
 	if q.table != nil {
-		if cause == task.DeadlineExceeded {
-			if q.finalizers[j.Route.Type].expire == nil {
-				return false, errInvalid
+		w, err = finishRow(ctx, t, func() (WriteResult, error) {
+			if cause == task.DeadlineExceeded {
+				if q.finalizers[j.Route.Type].expire == nil {
+					return "", errInvalid
+				}
+				return q.finalizers[j.Route.Type].expire(ctx, t.Tx, jobRow(j), j.FailureCount)
 			}
-			w, err = q.finalizers[j.Route.Type].expire(ctx, t.Tx, jobRow(j), j.FailureCount)
-		} else {
-			w, err = q.mappings[j.Route.Type].Finish(ctx, t.Tx, jobRow(j), r)
-		}
+			return q.mappings[j.Route.Type].Finish(ctx, t.Tx, jobRow(j), r)
+		})
 		if err != nil {
 			return false, err
 		}
@@ -185,8 +188,22 @@ func (q *queue) Maintain(ctx context.Context, ref protocol.QueueRef, limit int) 
 	var partial error
 	_, err := q.run(ctx, ref, true, func(ctx context.Context, t *txqueue.Tx) error {
 		report, partial = task.MaintenanceReport{}, nil
-		if _, err := t.ExecContext(ctx, "DELETE FROM "+t.Schema+".claims WHERE ctid IN (SELECT ctid FROM "+t.Schema+".claims WHERE pool=$1 AND prune_after<=$2 ORDER BY prune_after LIMIT $3)", t.Key, t.At, limit); err != nil {
-			return err
+		// 空领清理只处理已过保护期的行，独立于业务回调预算。批次满时继续，
+		// 每轮最多清理 4096 条，不让积压长期挤占执行权恢复。
+		for left := 4096; left > 0; {
+			batch := min(left, max(256, limit))
+			res, err := t.ExecContext(ctx, "DELETE FROM "+t.Schema+".claims WHERE ctid IN (SELECT ctid FROM "+t.Schema+".claims WHERE pool=$1 AND prune_after<=$2 ORDER BY prune_after LIMIT $3)", t.Key, t.At, batch)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n < int64(batch) {
+				break
+			}
+			left -= batch
 		}
 		list, err := t.Active(ctx)
 		if err != nil {
@@ -242,7 +259,7 @@ func (q *queue) Maintain(ctx context.Context, ref protocol.QueueRef, limit int) 
 
 func (s *executor) CheckOwnership(ctx context.Context, x task.Execution) (task.Ownership, error) {
 	status := task.Revoked
-	_, err := s.q.run(ctx, sessionRef(x.ID.Session), false, func(ctx context.Context, t *txqueue.Tx) error {
+	_, err := s.q.execution(ctx, x.ID, txqueue.Observe, func(ctx context.Context, t *txqueue.Tx) error {
 		a, ok, err := authorized(ctx, t, x)
 		if err != nil || !ok || a.End != nil || !t.At.Before(a.Execution.ExpiresAt) {
 			return err
@@ -264,10 +281,10 @@ func (s *executor) CheckOwnership(ctx context.Context, x task.Execution) (task.O
 }
 
 func (s *executor) ReportProgress(ctx context.Context, x task.Execution, p task.Progress) error {
-	if p.Completed < 0 || p.Total < 0 || p.Total > 0 && p.Completed > p.Total {
+	if len(p.Stage) > 64 || p.Completed < 0 || p.Total < 0 || p.Total > 0 && p.Completed > p.Total {
 		return errInvalid
 	}
-	_, err := s.q.run(ctx, sessionRef(x.ID.Session), true, func(ctx context.Context, t *txqueue.Tx) error {
+	_, err := s.q.execution(ctx, x.ID, txqueue.UpdateAttempt, func(ctx context.Context, t *txqueue.Tx) error {
 		a, ok, err := authorized(ctx, t, x)
 		if err != nil {
 			return err
@@ -292,12 +309,15 @@ func (s *executor) ReportProgress(ctx context.Context, x task.Execution, p task.
 }
 
 func (s *executor) Watch(ctx context.Context, id protocol.Session) (<-chan task.Revocation, error) {
-	if id.Scope != s.q.Scope() || id.ID == "" {
+	if id.Scope != s.q.Scope() || id.ID == "" || s.q.table != nil && s.q.table.Routing.Queue != sessionRef(id) {
 		return nil, txqueue.ErrScope
 	}
+	key := watchKey{s.q.db, sessionRef(id)}
+	batch, leave := key.join(id)
 	ch := make(chan task.Revocation)
 	go func() {
 		defer close(ch)
+		defer leave()
 		tick := time.NewTicker(200 * time.Millisecond)
 		defer tick.Stop()
 		last := map[task.ExecutionID]task.Ownership{}
@@ -307,24 +327,7 @@ func (s *executor) Watch(ctx context.Context, id protocol.Session) (<-chan task.
 				return
 			case <-tick.C:
 			}
-			next := map[task.ExecutionID]task.Ownership{}
-			_, err := s.q.run(ctx, sessionRef(id), false, func(ctx context.Context, t *txqueue.Tx) error {
-				list, err := t.ActiveFor(ctx, id)
-				if err != nil {
-					return err
-				}
-				for _, a := range list {
-					x := a.Execution
-					if x.ID.Session != id || !t.At.Before(x.ExpiresAt) {
-						continue
-					}
-					next[x.ID] = task.Held
-					if a.CancelRequested {
-						next[x.ID] = task.CancelRequested
-					}
-				}
-				return nil
-			})
+			next, err := batch.poll(ctx, key, id)
 			if err != nil {
 				return
 			}

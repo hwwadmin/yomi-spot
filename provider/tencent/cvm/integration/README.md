@@ -35,7 +35,7 @@ sha256sum "$out/worker-bin"
 ```
 
 1. 流水线将程序 `worker-bin` 放到私有发布目录。按下例填写 `square-v1.json`，用实际字节数和 SHA-256 十六进制摘要替换示例值。版本 ID 只能用于这次发布，不复用已发布的 ID。
-2. 对清单**原始字节**作 Ed25519 签名，`square-v1.sig` 保存 64 字节原始签名。镜像将 32 字节验签公钥以十六进制文本写入 `/etc/yomi-smoke/release.pub`。签名私钥保留在发布端。可参考[离线用例](./lifecycle_test.go)。
+2. 可直接用 [deploy.Publish](../../../../deploy/publish.go) 生成清单并上传三个文件。手动发布时对清单**原始字节**作 Ed25519 签名，`square-v1.sig` 保存 64 字节原始签名。镜像将 32 字节验签公钥以十六进制文本写入 `/etc/yomi-smoke/release.pub`。签名私钥保留在发布端。可参考[离线用例](./lifecycle_test.go)。
 3. 镜像准备系统用户 `yomi-smoke` 和 root 管理的 `/opt/yomi-smoke`，安装 [yomi-smoke-install](./installer/main.go) 到 `/usr/local/libexec/`。使用实例角色在 `/mnt/yomi-releases` 只读挂载发布目录，包含程序、清单和签名。安装任务通过[用户数据](https://cloud.tencent.com/document/product/213/4934)取得发布 ID，验签并检查目标系统、架构、长度和摘要。这个示例只安装一个可执行文件，其他系统依赖须预装。
 4. 配好下文的机器身份和网络，将 [yomi-smoke.service](./yomi-smoke.service) 装入镜像并启用。确保授予实例证书的宿主任务在启动 Worker 前完成。正常退出时不重启。
 

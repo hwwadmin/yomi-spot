@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/engine/internal/session"
-	"github.com/hwwadmin/yomi-spot/internal/snapshot"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/state"
 	"github.com/hwwadmin/yomi-spot/task"
@@ -24,6 +23,7 @@ func New() Engine {
 }
 
 type runtime struct {
+	events      chan<- Event
 	calls       chan func()
 	done, start chan struct{}
 	config      Config
@@ -33,12 +33,17 @@ type runtime struct {
 }
 
 type poolLoop struct {
-	current *pool
-	calls   chan func()
-	done    chan struct{}
+	beats    chan func(bool)
+	sessions chan sessionCall
+	current  *pool
+	calls    chan func()
+	done     chan struct{}
 }
 
 type pool struct {
+	beats                                  chan func(bool)
+	staged                                 *[]state.Session
+	events                                 chan<- Event
 	config                                 PoolConfig
 	deps                                   PoolDependencies
 	store                                  state.Store
@@ -51,7 +56,7 @@ type pool struct {
 	proposedRevision                       uint64 // 包括已尝试发布但尚未查明的版本。
 	policy                                 Timing
 	versions                               protocol.Versions
-	paused                                 bool
+	freezeCloud                            bool
 	nextMaintenance, nextReview, nextRenew time.Time
 	offline                                map[string]time.Time
 	blockers                               []string
@@ -60,13 +65,18 @@ type pool struct {
 
 type member struct {
 	session.Current
-	principal         string
-	instance          *protocol.InstanceID
-	build             protocol.Build
-	maximum, capacity protocol.Capacity
-	intent            protocol.Intent
-	draining          bool
-	idleSince         time.Time
+	principal                                          string
+	instance                                           *protocol.InstanceID
+	build                                              protocol.Build
+	maximum, capacity                                  protocol.Capacity
+	intent                                             protocol.Intent
+	draining                                           bool
+	idleSince                                          time.Time
+	recheckAt, unackedSince, drainSince, checkingSince time.Time
+	timeoutReason                                      string
+	metrics                                            []protocol.Metric
+	metricsAt                                          time.Time
+	resumeUntil                                        time.Time
 }
 
 func dispatch(ctx context.Context, done <-chan struct{}, calls chan<- func(), fn func() error) error {
@@ -89,7 +99,7 @@ func dispatch(ctx context.Context, done <-chan struct{}, calls chan<- func(), fn
 }
 
 // 注册表只负责分发，不在持有注册表时访问云端、数据库或调用宿主。
-func (e *runtime) onPool(ctx context.Context, id protocol.Pool, create bool, fn func(*poolLoop) error) error {
+func (e *runtime) findLoop(ctx context.Context, id protocol.Pool, create bool) (*poolLoop, error) {
 	var l *poolLoop
 	err := dispatch(ctx, e.done, e.calls, func() error {
 		l = e.pools[id]
@@ -105,7 +115,7 @@ func (e *runtime) onPool(ctx context.Context, id protocol.Pool, create bool, fn 
 			if !create {
 				return errPool
 			}
-			l = &poolLoop{calls: make(chan func()), done: make(chan struct{})}
+			l = &poolLoop{beats: make(chan func(bool)), sessions: make(chan sessionCall), calls: make(chan func()), done: make(chan struct{})}
 			e.pools[id] = l
 			go func(l *poolLoop) {
 				l.run(e.runCtx, e.config)
@@ -122,6 +132,10 @@ func (e *runtime) onPool(ctx context.Context, id protocol.Pool, create bool, fn 
 		}
 		return nil
 	})
+	return l, err
+}
+func (e *runtime) onPool(ctx context.Context, id protocol.Pool, create bool, fn func(*poolLoop) error) error {
+	l, err := e.findLoop(ctx, id, create)
 	if err != nil {
 		return err
 	}
@@ -174,6 +188,9 @@ func defaults(c *Config) error {
 	if t.OfflineGrace < t.PermitDuration {
 		return errPool
 	}
+	if t.CommandTimeout == 0 {
+		t.CommandTimeout = t.HeartbeatTimeout
+	}
 	if t.OperationTimeout == 0 {
 		t.OperationTimeout = 5 * time.Second
 	}
@@ -199,7 +216,7 @@ func (e *runtime) Run(ctx context.Context, c Config, deps Dependencies) error {
 	if deps.Store == nil || defaults(&c) != nil {
 		return errPool
 	}
-	e.config, e.store = c, deps.Store
+	e.config, e.store, e.events = c, deps.Store, deps.Events
 	e.pools = make(map[protocol.Pool]*poolLoop)
 	e.runCtx = ctx
 	for ctx.Err() == nil {
@@ -224,6 +241,10 @@ func (l *poolLoop) run(ctx context.Context, c Config) {
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
+		case hb := <-l.beats:
+			hb(false)
+		case sc := <-l.sessions:
+			l.sessionsBatch(ctx, c, sc)
 		case fn := <-l.calls:
 			fn()
 		case <-tick.C:
@@ -231,6 +252,7 @@ func (l *poolLoop) run(ctx context.Context, c Config) {
 				call, cancel := context.WithTimeout(ctx, c.Timing.OperationTimeout)
 				if err := p.cycle(call, c); err != nil {
 					p.blockers = []string{err.Error()}
+					p.emit(Event{Code: "cycle_failed", ReasonCode: err.Error()})
 				}
 				cancel()
 			}
@@ -239,6 +261,7 @@ func (l *poolLoop) run(ctx context.Context, c Config) {
 		if p == nil {
 			return
 		}
+		p.beats = l.beats
 		period := min(time.Until(p.nextReview), time.Until(p.nextMaintenance), time.Until(p.nextRenew))
 		tick.Reset(max(0, period))
 	}
@@ -257,17 +280,34 @@ func (p *pool) commit(ctx context.Context, change state.Change) error {
 		return errOwnership
 	}
 	p.snapshot.Revision = rev
-	snapshot.Apply(&p.snapshot, change)
+	p.snapshot.Apply(change)
 	return nil
 }
 
 func (p *pool) cycle(ctx context.Context, c Config) error {
 	now := time.Now()
+	if !now.Before(p.lease.ExpiresAt) {
+		p.nextReview, p.nextMaintenance, p.nextRenew = now.Add(p.policy.ReconcileInterval), now.Add(p.policy.MaintenanceInterval), now.Add(p.policy.RenewInterval)
+		fresh, err := acquirePool(ctx, p.store, c, p.config, p.deps, p.events)
+		if err != nil {
+			return err
+		}
+		if fresh.lease.Epoch <= p.lease.Epoch {
+			_ = fresh.store.Release(ctx, fresh.lease)
+			return errOwnership
+		}
+		fresh.restoreCapacity()
+		fresh.beats = p.beats
+		*p = *fresh
+		p.emit(Event{Code: "lease_reacquired"})
+		now = time.Now()
+	}
 	if !now.Add(p.policy.LeaseDuration - p.policy.RenewInterval).Before(p.lease.ExpiresAt) {
 		renewed, err := p.store.Renew(ctx, p.lease, p.policy.LeaseDuration)
-		if err != nil || renewed.Epoch != p.lease.Epoch || renewed.Holder != p.lease.Holder || renewed.Pool != p.lease.Pool || !renewed.ExpiresAt.After(now) {
+		if err != nil || renewed.Epoch != p.lease.Epoch || renewed.Holder != p.lease.Holder || renewed.Pool != p.lease.Pool || !renewed.ExpiresAt.After(time.Now()) {
 			p.nextReview, p.nextMaintenance = now.Add(p.policy.ReconcileInterval), now.Add(p.policy.MaintenanceInterval)
 			p.nextRenew = now.Add(min(p.policy.ReconcileInterval, p.policy.RenewInterval))
+			p.emit(Event{Code: "lease_renew_failed"})
 			return errOwnership
 		}
 		p.lease = renewed
@@ -275,8 +315,21 @@ func (p *pool) cycle(ctx context.Context, c Config) error {
 	p.nextRenew = p.lease.ExpiresAt.Add(p.policy.RenewInterval - p.policy.LeaseDuration)
 	if !now.Before(p.nextMaintenance) {
 		p.nextMaintenance = now.Add(c.Timing.MaintenanceInterval)
+		if keep := p.config.EndedNodeRetention; keep > 0 {
+			cut := now.Add(-max(time.Hour, keep))
+			if old := p.snapshot.PrunableNodes(cut); len(old) > 0 {
+				if err := p.commit(ctx, state.Change{PruneEndedBefore: cut}); err != nil {
+					return err
+				}
+				for id := range old {
+					w := protocol.WorkerID{Pool: p.lease.Pool, Source: protocol.Spot, ID: id}
+					delete(p.boots, w)
+					delete(p.members, w)
+				}
+			}
+		}
 		if m := p.deps.Queue.Maintenance; m != nil {
-			if _, err := m.Maintain(ctx, p.config.Routing.Queue, c.MaintenanceBatch); err != nil {
+			if err := p.waitIO(func() error { _, err := m.Maintain(ctx, p.config.Routing.Queue, c.MaintenanceBatch); return err }); err != nil {
 				p.nextReview = p.nextMaintenance
 				return errors.New("maintenance_failed")
 			}
@@ -286,11 +339,11 @@ func (p *pool) cycle(ctx context.Context, c Config) error {
 		return nil
 	}
 	p.nextReview = now.Add(min(c.Timing.ReconcileInterval, p.config.Claims.ResidentCheckInterval))
+	p.reviewCommands(now)
 	if err := p.reconcile(ctx); err != nil {
 		// 云端事实不全时保留占位并冻结云操作，常驻仍可办理授权。
-		paused := p.paused
-		p.paused = true
-		defer func() { p.paused = paused }()
+		p.freezeCloud = true
+		defer func() { p.freezeCloud = false }()
 		if e := p.schedule(ctx); e != nil {
 			return e
 		}

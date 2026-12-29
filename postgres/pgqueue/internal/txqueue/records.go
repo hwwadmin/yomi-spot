@@ -77,6 +77,7 @@ const (
 // 同号异内容拒绝覆盖。仅提交请求记录 ContentID。旧版本失效不写入新版本结果。
 // 领域更新、失败计数、退避或终态与释放占用同事务提交。失权不消耗预算。
 type AttemptEnd struct {
+	ReasonCode   string
 	Reason       EndReason
 	ContentID    string
 	Outcome      task.Outcome

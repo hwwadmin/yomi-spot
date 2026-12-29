@@ -17,40 +17,48 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 		return unknown, errInvalid
 	}
 	var result task.ClaimResult
-	_, err := e.q.run(ctx, sessionRef(r.Session), true, func(ctx context.Context, t *txqueue.Tx) error {
-		c, found, err := t.Lookup(ctx, r)
+	ref := sessionRef(r.Session)
+	if e.q.table != nil && e.q.table.Routing.Queue != ref {
+		return unknown, txqueue.ErrScope
+	}
+	rejected := false
+	stats := txqueue.Trace(ctx)
+	_, err := e.q.db.RunClaim(ctx, ref, r, &e.q.lastAllocation, func(ctx context.Context, t *txqueue.Tx) error {
+		rejected = false
+		c, found, invalid, err := t.Lookup(ctx, r)
 		if err != nil {
 			return err
 		}
 		if found {
+			t.Loading = true
 			result, err = e.replay(ctx, t, c)
 			return err
 		}
 		c = txqueue.Claim{Authority: r.Authority, RequestID: r.RequestID, Routes: r.Routes, Decision: task.NotApplied}
 		result = task.ClaimResult{RequestID: r.RequestID, Decision: task.NotApplied}
-		// 查证也持有池写锁。空决定封住迟到的原请求。
+		// 查证也持有与原请求相同的池或会话锁。空决定封住迟到的原请求。
 		if r.LookupOnly {
 			return t.SaveClaim(ctx, c)
 		}
-		var invalid bool
-		if err = t.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+t.Schema+".invalidations WHERE pool=$1 AND session_id=$2)", t.Key, txqueue.Key(r.Session)).Scan(&invalid); err != nil {
-			return err
-		}
-		if invalid {
+		reject := func(stale bool) error {
+			rejected = stale
 			c.Reason = task.GrantInvalid
 			result.Reason = c.Reason
 			return t.SaveClaim(ctx, c)
+		}
+		if invalid {
+			return reject(false)
 		}
 		if r.Decide == nil || t.Allocation.RetryDelays == nil || len(r.Routes) == 0 {
 			return errInvalid
 		}
 		i := slices.IndexFunc(t.Allocation.Grants, func(g task.Grant) bool { return g.Session == r.Session })
 		if i < 0 {
-			return txqueue.ErrStale
+			return reject(true)
 		}
 		grant := t.Allocation.Grants[i]
 		if grant.Version != r.GrantVersion || grant.CommandVersion != r.CommandVersion || !t.At.Before(grant.Allowance.ExpiresAt) || !t.At.Before(r.ValidUntil) {
-			return txqueue.ErrStale
+			return reject(true)
 		}
 		for _, route := range r.Routes {
 			if !slices.Contains(grant.Allowance.Capacity.Routes, route) {
@@ -60,17 +68,24 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 				return errInvalid
 			}
 		}
+		start := time.Now()
 		v, err := e.q.read(ctx, t, claimRows)
+		stats.Read += time.Since(start)
 		if err != nil {
 			return err
 		}
+		start = time.Now()
 		facts := v.facts(t, t.Allocation)
 		p, err := r.Decide(facts)
+		stats.Decide += time.Since(start)
 		if err != nil {
 			return err
 		}
 		if p.Version != t.Version || p.ValidUntil.IsZero() || p.ValidUntil.After(r.ValidUntil) || p.ValidUntil.After(grant.Allowance.ExpiresAt) || p.Limit != len(p.Ranges) || p.Limit > 1 {
 			return txqueue.ErrStale
+		}
+		if t.Parallel && len(p.NextReservations) > 0 {
+			return txqueue.ErrWholePool
 		}
 		c.Reason = p.Reason
 		t.Reservations, t.Progress = p.NextReservations, facts.Progress
@@ -83,10 +98,18 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 			for _, group := range facts.Ready[:pick.RangeIndex] {
 				index += group.Count
 			}
-			if index < 0 || index >= int64(len(v.ready)) {
-				return errInvalid
+			var j txqueue.Job
+			if v.pick != nil {
+				j, err = v.pick(ctx, index)
+				if err != nil {
+					return err
+				}
+			} else {
+				if index < 0 || index >= int64(len(v.ready)) {
+					return errInvalid
+				}
+				j = v.ready[index]
 			}
-			j := v.ready[index]
 			if !slices.Contains(r.Routes, j.Route) {
 				return errInvalid
 			}
@@ -109,16 +132,34 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 			}
 		}
 		result.Decision, result.Reason = c.Decision, c.Reason
-		if err = t.SaveClaim(ctx, c); err != nil {
+		start = time.Now()
+		defer func() { stats.Write += time.Since(start) }()
+		if result.Execution != nil {
+			if err = t.SaveStart(ctx, c, p.ValidUntil); err != nil {
+				return err
+			}
+			if t.Parallel {
+				return nil
+			}
+		} else if err = t.SaveClaim(ctx, c); err != nil {
 			return err
 		}
-		if err = t.SaveControl(ctx, false); err != nil {
-			return err
+		// 空轮询仍需持久化原请求决定以便查证，无预留变化时跳过第二次控制行写入。
+		if (result.Execution != nil && r.Session.Worker.Source == protocol.Resident) || !slices.Equal(facts.Reservations, t.Reservations) {
+			if err = t.SaveControl(ctx, false); err != nil {
+				return err
+			}
 		}
 		return t.Before(ctx, p.ValidUntil)
 	})
 	if err != nil {
 		return unknown, err
+	}
+	if rejected {
+		return result, txqueue.ErrStale
+	}
+	if result.Execution != nil {
+		(watchKey{e.q.db, ref}).notify(result.Execution.ID)
 	}
 	return result, nil
 }
@@ -137,20 +178,7 @@ func (e *executor) load(ctx context.Context, t *txqueue.Tx, j txqueue.Job) ([]by
 }
 
 func (e *executor) start(ctx context.Context, t *txqueue.Tx, s protocol.Session, j txqueue.Job) (*task.Execution, *task.Payload, error) {
-	data, status, err := e.load(ctx, t, j)
-	if err != nil {
-		return nil, nil, err
-	}
-	switch status {
-	case RowChanged:
-		return nil, nil, txqueue.ErrChanged
-	case InvalidRow:
-		_, err := e.q.finalize(ctx, t, j, task.InvalidInput)
-		return nil, nil, err
-	case Loaded:
-	default:
-		return nil, nil, errInvalid
-	}
+	original := j
 	if j.PlanVersion.Epoch == 0 {
 		j.RetryByCode = t.Allocation.RetryByCode
 		j.PlanVersion, j.RetryDelays = t.Allocation.ID, t.Allocation.RetryDelays
@@ -160,19 +188,46 @@ func (e *executor) start(ctx context.Context, t *txqueue.Tx, s protocol.Session,
 	j.ActiveID = protocol.NewID()
 	j.RetryAt = time.Time{}
 	j.Progress = nil
-	x := task.Execution{ID: task.ExecutionID{Session: s, TaskID: j.Reference.TaskID, AttemptID: j.ActiveID}, Route: j.Route, DedupKey: j.DedupKey, Deadline: j.Deadline, ExpiresAt: t.At.Add(e.q.lease), Token: []byte(protocol.NewID())}
+	if t.Parallel {
+		// 与 Finish 保持相同锁序。直接写入本次任务快照，省去占位行和第二次更新。
+		// 并发领取导致的旧快照冲突在业务回调前重试。后续任一失败均回滚这笔写入。
+		begin := time.Now()
+		err := t.SaveJob(ctx, j)
+		txqueue.Trace(ctx).Write += time.Since(begin)
+		if err != nil {
+			return nil, nil, err
+		}
+		t.Loading = true
+	}
+	start := time.Now()
+	data, status, err := e.load(ctx, t, original)
+	txqueue.Trace(ctx).Load += time.Since(start)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch status {
+	case RowChanged:
+		return nil, nil, txqueue.ErrChanged
+	case InvalidRow:
+		if t.Parallel {
+			return nil, nil, txqueue.ErrWholePool
+		}
+		_, err := e.q.finalize(ctx, t, original, task.InvalidInput)
+		return nil, nil, err
+	case Loaded:
+	default:
+		return nil, nil, errInvalid
+	}
+
+	x := task.Execution{Attempt: j.Attempts, ID: task.ExecutionID{Session: s, TaskID: j.Reference.TaskID, AttemptID: j.ActiveID}, Route: j.Route, DedupKey: j.DedupKey, Deadline: j.Deadline, ExpiresAt: t.At.Add(e.q.lease), Token: []byte(protocol.NewID())}
 	for i, p := range t.Progress {
 		if p.Session == s && p.Route == j.Route {
 			t.Progress[i].Sequence++
 		}
 	}
-	if err = t.SaveJob(ctx, j); err != nil {
-		return nil, nil, err
-	}
+
 	a := txqueue.Attempt{Round: j.Round, StartedAt: t.At, Execution: x, RowVersion: j.Version, Priority: j.Priority, ReadyAt: j.ReadyAt}
-	if err = t.SaveAttempt(ctx, a); err != nil {
-		return nil, nil, err
-	}
+	t.StageStart(j, a)
 	return &x, &task.Payload{Input: data}, nil
 }
 

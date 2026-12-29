@@ -13,6 +13,9 @@ import (
 // ErrResourceUnavailable 表示本机暂时无法承接任务。骨架停领、归还，等待健康复查。
 var ErrResourceUnavailable = errors.New("worker resource unavailable")
 
+// ErrProgressUnavailable 表示续租或状态复核期间暂不可报告进度。
+var ErrProgressUnavailable = execution.ErrProgressUnavailable
+
 var errInput = errors.New("invalid task input")
 var errOutput = errors.New("invalid task output")
 
@@ -47,7 +50,7 @@ type executionContext struct {
 
 func (c executionContext) Execution() Execution { return c.info }
 
-func (b Binding) invoke(ctx context.Context, root string, x task.Execution, input []byte, report func(context.Context, task.Progress) error) (out task.Completion) {
+func (b Binding) invoke(ctx context.Context, root string, x task.Execution, input []byte, report func(context.Context, task.Progress) error, events chan<- Event) (out task.Completion) {
 	out = task.Completion{Execution: x, Outcome: task.Retryable}
 	defer func() {
 		if recover() != nil {
@@ -59,17 +62,22 @@ func (b Binding) invoke(ctx context.Context, root string, x task.Execution, inpu
 		ctx, cancel = context.WithTimeout(ctx, b.Timeout)
 		defer cancel()
 	}
-	info := Execution{TaskID: x.ID.TaskID, DedupKey: x.DedupKey, AttemptID: x.ID.AttemptID, Logger: slog.Default().With("attempt", x.ID.AttemptID), Report: report}
+	info := Execution{WorkerID: x.ID.Session.Worker, Attempt: x.Attempt, TaskID: x.ID.TaskID, DedupKey: x.DedupKey, AttemptID: x.ID.AttemptID, Logger: slog.Default().With("attempt", x.ID.AttemptID), Report: report}
 	if b.NeedsWorkDir {
 		dir, err := os.MkdirTemp(root, "attempt-")
 		if err != nil {
+			emit(events, "workdir_unavailable", x, "")
 			out.Outcome = execution.ReturnForCapacity
 			return
 		}
-		defer os.RemoveAll(dir)
+		defer func() {
+			if os.RemoveAll(dir) != nil {
+				emit(events, "workdir_cleanup_failed", x, "")
+			}
+		}()
 		info.WorkDir = dir
 	}
-	data, err := b.Handle(executionContext{ctx, info}, input)
+	data, err := b.Handle(executionContext{context.WithValue(ctx, executionKey{}, info), info}, input)
 	switch {
 	case errors.Is(err, errInput):
 		out.Outcome, out.Cause = task.Failed, task.InvalidInput

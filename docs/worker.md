@@ -202,7 +202,7 @@ SDK 提供可选的 PostgreSQL 任务源，独立于控制端核心。这样新�
 
 **已有 PostgreSQL 表。** 两端共享 [Table](../postgres/pgqueue/table.go) 和映射。单类型控制端用 `pgqueue.OpenMappedScheduler` 复用 `Finish`。没有截止时间的池也可用不带终结绑定的 `pgqueue.OpenTableScheduler`。
 
-单类型 Worker 可用 [tableworker.OpenSingle](../postgres/pgqueue/tableworker/open.go) 一次绑定 `Mapping[I,O]` 与 `worker.Handler[I,O]`。需要额外执行选项或多个任务类型时用 `tableworker.Bind` 和 `tableworker.Open`。将返回值放到 `Bindings.Tasks`，留空 `Handlers`。各 Worker 可以绑定不同类型子集。
+单类型 Worker 可用 [tableworker.OpenSingle](../postgres/pgqueue/tableworker/open.go) 一次绑定 `Mapping[I,O]` 与 `worker.Handler[I,O]`。可选传入 `tableworker.Options` 设置超时、工作目录和错误分类。多个任务类型时用 `tableworker.Bind` 和 `tableworker.Open`。将返回值放到 `Bindings.Tasks`，留空 `Handlers`。各 Worker 可以绑定不同类型子集。
 
 `Load` 区分有效输入、行变化和永久无效。永久无效时由 SDK 在原短事务内复用 `Finish` 终结该版本。正常领取提交后才运行处理器。结果写回使用另一笔短事务，按 `Outcome` 和 `Cause` 裁决。回滚后回调可能重入。详见[三个回调的约定](./task-sources.md)。两种 PostgreSQL 入口的重试由 `PoolConfig.Retry` 和可选的 `RetryByCode` 指定，Worker 不另填策略。
 
@@ -301,3 +301,49 @@ SDK 提供可选的 PostgreSQL 任务源，独立于控制端核心。这样新�
 - **验证发布隔离。** 更换机型、网络或凭据不改处理函数。常规业务发布不改控制端，回滚不重新构建历史制品。
 
 本地测试结果和待验证项见[实施计划](./implementation-plan.md)，设计背景见[总体架构](./architecture.md)。
+
+## 执行信息与磁盘保护
+
+处理器可从 `worker.ExecutionContext` 读取 `WorkerID`、`TaskID`、`AttemptID` 和 `Attempt`。PostgreSQL 从 1 计实际授予次数，人工重开后从头计算。未提供次数的自有任务源返回 0。进度回调非空时可传入 `task.Progress.Stage`，例如 export。阶段只使用不含敏感信息的短标识，PostgreSQL 限制为 64 字节。
+
+需要工作目录时给绑定设置 `NeedsWorkDir`，指定 `WorkRoot`。缺省由宿主准备目录，显式设置 `CreateWorkRoot` 时由 SDK 在注册前创建缺失的目录，创建失败则返回错误。自检在根目录内创建独立临时目录，写入探测文件并清理，失败时停领并报告 `workdir_unavailable`、`workdir_unwritable` 或 `workdir_cleanup_failed`。可选的 `worker.Config.MinFreeBytes` 缺省为零。启用后在首次自检和有效 Run 心跳时检查工作卷可用字节，空间不足或查询失败时上报 `workdir_space` 并暂停新领取，已有任务继续执行。容量恢复后继续通过宿主自检和调度许可决定是否接单。支持 Linux、macOS 和 Windows，其他平台在显式配置阈值后保持停领。该检查不预留磁盘空间。
+
+### 执行结果事件
+
+宿主可传入带缓冲的 `worker.Bindings.Events`。仅在本次 Run 返回后关闭通道。每条 [Event](../worker/events.go) 带时间、事件码及可用的执行标识，不传任务数据、凭据、路径和错误正文。通道满时丢弃，可靠通知仍应在业务事务内登记。
+
+| 事件 | 含义 |
+|---|---|
+| started、handler_finished | 开始执行及业务处理器返回，后者的 Outcome 只表示本次处理结果 |
+| commit_unknown、commit_error、resolve_error | 提交结果不明、提交调用异常或查证异常。等待同一尝试的权威决定 |
+| committed | 任务源已确认提交。两种 PostgreSQL 入口返回该次执行的真实 Outcome，可能是 retryable。只确认提交的原生任务源留空 |
+| ownership_lost、released | 已失权或已确认归还 |
+| claim_error、renew_error、renew_unknown、release_error | 领取、续租或归还阶段的诊断信号 |
+| workdir_create_failed、workdir_unavailable、workdir_unwritable、workdir_cleanup_failed | 工作目录创建、使用、写入或清理失败 |
+
+处理器超时、取消及失租可能导致完成事件与提交结果不同。外部计费和业务状态以持久化结果为准。
+
+## 主动停机与凭据轮换
+
+宿主保留 `w := worker.New()`，在一个执行流调用 `w.Run(runCtx, bindings)`，由另一个执行流发起 `w.Shutdown(graceCtx)`。先保持 runCtx 有效，graceCtx 使用独立的停机期限。禁止在当前 Handler、Prepare、Collect 或 Cleanup 中同步等待自己的 Shutdown。
+
+- 本机立即停领，不再接受迟到或续发的许可。已在途的执行继续心跳、续租、提交和查证，然后注销并清理。多个调用者等待同一轮结束，任一调用者的期限耗尽都会要求强制退出。
+- 超时返回 graceCtx 的错误，Run 会请求处理器取消并尝试归还。Run 返回才表示依赖已释放。直接取消 runCtx 仍走强制路径。处理器和扩展应响应取消，SDK 无法强制结束忽略上下文的业务调用。
+- `Bindings.ValidUntil` 是依赖硬截止时间。设置 `Timing.DrainBeforeExpiry` 可提前自动排空。启动时已经进入该窗口会拒绝启动。零值保留原来的硬截止行为。宿主取得新凭据后再运行新一轮。
+- 在 Handler 派生的超时、取消或带值上下文上使用 `worker.ExecutionFrom(ctx)` 获取执行信息。可选进度用 `x.TryReport(ctx, progress)`。需要明确错误时使用 `x.Report` 并检查其是否存在。续租或所有权复核期间可能返回 `worker.ErrProgressUnavailable`，业务中止依据是执行上下文取消。
+
+连续收到明确的无任务决定时，领取间隔由 40 毫秒逐渐增至 3 秒。存在常驻预留窗口时还受窗口三分之一限制。只续发相同容量的许可会保留退避，恢复领取或改变容量会立即复查。业务方不需要额外轮询。
+
+参见[两种任务源的排空及强制退出验证](../postgres/integration/shutdown_test.go)和[宿主超时、重复停机及提前排空](../worker/shutdown_test.go)。
+
+### 从宿主取消到释放连接
+
+宿主只有一个退出上下文时，用 `worker.RunManaged(ctx, bindings, grace)`，其中宽限期必须大于零。已经取消的上下文不会启动 Worker。运行中取消先封住新领取，保持心跳、续租和提交查证，等本批完成再注销。超过宽限期时会取消执行，并在退出后返回包含 `context.DeadlineExceeded` 的错误。处理器必须响应取消，清理与回收可能使返回时间超过宽限期。数据库、控制通道及临时目录都应保留到方法返回。需要在线更改并发度或主动排空的宿主继续使用 `New`、`Run` 和 `Shutdown`。
+
+处理器结束时，若剩余执行租约不超过续期提前量和提交超时中的较小值，支持续租的任务源会先收到一次续期请求。未确认前沿用原请求号。进入提交后不再并发续租。写回超过租约时 PostgreSQL 会回滚，运行时查证原尝试，未完成的任务由维护回收。外部文件或调用仍需按尝试隔离并幂等发布。
+
+### 进度与撤销成本
+
+`Tuning.ProgressInterval` 为零时按调用上报。正值在新任务开始时生效，首条和阶段切换立即发送，同阶段的连续上报只保留最新值，按间隔尽力发送。此时 TryReport 返回成功也可能仅表示已接收。处理器结束会撤销未发送的更新并等待在途上报退出，不能用进度承诺完成。
+
+PostgreSQL 撤销监听按进程、连接池、绑定和队列合并，空闲时降低查询频率。本地成功领取会唤醒监听。每次开工仍先核实所有权，提交按数据库状态重新裁决，监听快照不参与授权、提交或常驻预留。

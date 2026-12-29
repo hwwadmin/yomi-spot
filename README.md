@@ -2,7 +2,7 @@
 
 **yomi-spot** 是面向竞价节点的 Go SDK。调度引擎嵌入接入方的常驻服务，统一调度节点和 Worker。业务方基于 SDK 提供的 Worker 骨架实现任务处理、参数配置与采集。
 
-**当前进度**　[实施计划](./docs/implementation-plan.md) 中 01–12 和接入优化 14–21 已有实现和测试。两种任务源使用真实 PostgreSQL 验证，腾讯云 CVM 使用离线平台、签名制品和独立 Worker 子进程验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机、平台抢占与释放仍待实测。
+**当前进度**　[实施计划](./docs/implementation-plan.md) 中 01–12 和接入优化 14–69 已有实现和测试。两种任务源使用真实 PostgreSQL 验证，腾讯云 CVM 使用离线平台、签名制品和独立 Worker 子进程验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机、平台抢占与释放仍待实测。
 
 ## SDK 形态
 
@@ -33,7 +33,7 @@
 第一期重点支持两种 PostgreSQL 接入方式。宿主按角色注入 `*sql.DB`，在 [`PoolConfig.Retry`](./engine/pool.go) 统一配置业务重试。SDK 负责领取事务、常驻优先、执行权、未执行任务的异常终结与结果查证。详见[任务源接入指南](./docs/task-sources.md)。
 
 - **[标准队列](./postgres/pgqueue/roles.go)** 一次绑定取得类型化客户端。支持普通提交、同库事务提交、查询、等待和取消，业务方无需实现队列回调。
-- **[已有业务表](./postgres/pgqueue/table.go)** 保留原生产入口。单种任务提供 `List`、`Load`、`Finish` 三个回调，常驻服务用 `pgqueue.OpenMappedScheduler`，执行端用 `tableworker.OpenSingle`。按需通过 [TableManager](./postgres/pgqueue/manager.go) 查询进度、取消、重跑和查看历史。所有消费者须共享同库执行权。
+- **[已有业务表](./postgres/pgqueue/table.go)** 保留原生产入口。单种任务提供 `List`、`Load`、`Finish` 三个回调，常驻服务用 `pghost.StartMapped`，执行端用 `tableworker.OpenSingle`，可选传入一份 `tableworker.Options` 设置工作目录、超时和错误分类。按需通过 [TableManager](./postgres/pgqueue/manager.go) 查询进度、取消、重跑和查看历史。所有消费者须共享同库执行权。
 - 已有其他可靠任务系统时，保留 [`TaskSource`](./task/source.go) 扩展，按需补充采样和授权能力。
 
 - **调度引擎**根据各池需求决定节点数量、部署版本和 Worker 的目标状态。
@@ -41,13 +41,33 @@
 - **业务扩展**定义参数来源、业务依赖、处理器和自定义采集项。
 - **云平台适配器**封装各平台的竞价采购、实例查询、回收和中断通知。
 
+### 装配和运维
+
+- [生产接入与切换](./docs/embedded-integration.md#生产接入与切换)涵盖配置预检、热更新、Worker 主动排空、管理事务和 GORM 宿主示例。已有表切换前用 `pgqueue.Preflight` 全量校验。仅在数据库能保证候选唯一且字段合法时，单路由可设置 `Table.UniqueCandidates`。评估并发规模前请看[持续负载记录](./docs/sustained-load.md)，特别是单池排队时间和领取许可的有效期。
+
+- 控制端用 [pghost.Start](./postgres/pghost/start.go) 启动内置队列，用 `pghost.StartMapped` 接入已有表。二者都返回已挂载首池的 [Controller](./engine/start.go)，宿主可以直接注册控制路由、查询和更新池、等待退出或主动关闭。自有任务源用 `engine.Start`。
+- 首次部署可设置 `PoolConfig.StartPaused`。用 `SetMaintenance` 同时切换停领和伸缩，或分步恢复领取、检查容量、试算再恢复伸缩。停领期间不新增采购。跨进程运维可选用 [managementhttp](./managementhttp/http.go)，与 Worker 通道独立授权。
+- [接入指南](./docs/embedded-integration.md)包含两端依赖、重启停领、指定节点回收及真实 PostgreSQL 验证步骤。需要在业务列表按运行状态筛选时，先关联 [task_runtime](./postgres/pgqueue/migrations/006_runtime_expiry.sql) 再分页。
+
 ### 接入长任务
 
 [分批导出示例](./examples/artifacts/export.go)用一个处理器生成数据和汇总两份文件。[真实数据库用例](./postgres/integration/artifacts_test.go)展示已有表如何在同一事务中取消或重开任务，如何只引用成功提交的那一组产物。
 
-宿主可把 [controlhttp.Handler](./controlhttp/http.go) 挂到已有 HTTPS 服务，向 Worker 注入 `controlhttp.NewClient` 返回的客户端。镜像安装任务可调用 [deploy.Install](./deploy/install.go) 验签并安装。监听、身份认证、配置来源、挂载和服务启动由接入方控制。
+宿主可把 [controlhttp.Handler](./controlhttp/http.go) 挂到已有 HTTPS 服务，向 Worker 注入 `controlhttp.NewClient` 返回的客户端。发布端可用 [deploy.Publish](./deploy/publish.go) 从可执行文件生成签名清单，注入签名器和上传函数。镜像安装任务可调用 [deploy.Install](./deploy/install.go) 验签并安装。监听、身份认证、配置来源、挂载和服务启动由接入方控制。
 
-**升级前请显式执行 `pgqueue.Migrate`。** [迁移 004](./postgres/pgqueue/migrations/004_history.sql) 增加尝试序号、查询索引和空领记录清理时间。已有大表请先在副本验证迁移耗时和锁影响。
+**升级前请显式执行 `pgqueue.Migrate` 至 007。** [迁移 007](./postgres/pgqueue/migrations/007_management_receipts.sql) 新增管理请求回执。 运行视图增加 `reclaim_pending`，失租后尚未回收的任务不会被算作运行中。已有表的 `Finish` 仅在返回 `Written` 时保留事务内写入。 [迁移 004](./postgres/pgqueue/migrations/004_history.sql) 增加尝试序号、查询索引和空领记录清理时间。已有大表请先在副本验证迁移耗时和锁影响。
+
+## 已有业务表的双端接入
+
+升级任务库时先执行 `pgqueue.Migrate` 应用[迁移 008](./postgres/pgqueue/migrations/008_claim_lanes.sql)。已有业务表可选择独立额度并行领取和单行写回。启用条件见[任务源](./docs/task-sources.md)，500 个完整 Worker 的测试口径见[持续并发验证](./docs/sustained-load.md)。
+
+[导出任务示例](./docs/embedded-integration.md)把同一份表映射交给常驻服务和 Worker。示例包含独立连接池、HTTPS 控制、实际文件产物、批量状态查询入口和故障处理说明。节点宿主可用 [deploy.Bootstrap](./deploy/bootstrap.go) 一次完成引导，启动方式由宿主注入。
+
+已有表的 `Finish` 从 `TableResult.Execution` 读取执行者、执行次数和时间。需要重置非活动轮次的重试预算时，在业务事务内调用 `RestartTx`。只调整退避时间用 `RescheduleTx`。详见[任务管理](./docs/task-sources.md)。
+
+`SetResidentMaintenance` 按常驻身份持久停领，`SetIntent` 只控制当前会话。Worker 可选用 `CreateWorkRoot` 创建缺失目录，通过 `Bindings.Events` 区分处理器完成、提交查证、失权与归还。自定义状态存储可以直接调用 `state.Snapshot.Apply` 合并变更。
+
+控制租约过期后，引擎会重新竞争并恢复快照。竞价实例回收失败时先核实归属再有限重试。宿主可接收 `engine.Dependencies.Events`，并用 `Inspect` 核对受阻的回收操作。事件不落库。
 
 ## 本地运行
 
@@ -77,7 +97,9 @@ go test ./... ./postgres/... ./provider/tencent/cvm/...
 go vet ./... ./postgres/... ./provider/tencent/cvm/...
 ```
 
-PostgreSQL 和腾讯云 CVM 模块通过 `go.work` 引用尚未发布的核心模块，独立发布前需声明对应版本。数据库驱动由宿主选择并注入 `*sql.DB`，仅集成测试使用 `github.com/lib/pq`。
+三个模块的 `go.mod` 均不含本地替换。仓库通过 `go.work` 联调核心候选版本 `v0.1.0-rc.1`。该编号用于发布前验证，尚未发布到远端。外部项目按角色选择依赖，数据库驱动由宿主选择并注入 `*sql.DB`。
+
+准备好第三方依赖缓存后运行 `go test -tags modulecheck -count=1 -run TestIndependentModules ./integration`。[外部项目测试](./integration/modules_test.go)通过临时文件代理加载三个独立模块，并在空模块缓存、`GOWORK=off`、无 `replace` 的消费项目中检查五种组合。完成[分模块发布](./docs/project-layout.md#发布规则)后，可将 `YOMI_SPOT_RELEASE_VERSION` 设置为实际的共同版本，以宿主 Go 环境重新下载验证。
 
 ### PostgreSQL 验证
 

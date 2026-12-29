@@ -27,7 +27,7 @@ func (o *occupancy) Active(context.Context, protocol.Session) ([]task.ExecutionI
 }
 
 func TestSpotRetirement(t *testing.T) {
-	for _, kind := range []string{"lifetime_drain", "deployment_drain", "worker_offline"} {
+	for _, kind := range []string{"manual_drain", "lifetime_drain", "deployment_drain", "worker_offline"} {
 		t.Run(kind, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e, q, _, cfg, shutdown := setup(t)
@@ -68,6 +68,29 @@ func TestSpotRetirement(t *testing.T) {
 					t.Fatal("worker did not start")
 				}
 				reader.busy.Store(true)
+				if kind == "manual_drain" {
+					call := engine.RecycleRequest{Owner: node.Owner, Instance: *node.Instance}
+					wrong := call
+					wrong.Instance.ID = "other"
+					if e.RequestRecycle(ctx, wrong) == nil {
+						t.Fatal("accepted wrong instance")
+					}
+					if err := e.SetScalingPaused(ctx, pool, true); err != nil {
+						t.Fatal(err)
+					}
+					for range 2 {
+						if err := e.RequestRecycle(ctx, call); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if e.SetIntent(ctx, engine.Target{Pool: pool, Source: protocol.Spot}, protocol.Run) == nil {
+						t.Fatal("overrode manual drain")
+					}
+					time.Sleep(100 * time.Millisecond)
+					if cloud.Terminates.Load() != 0 {
+						t.Fatal("terminated before drain")
+					}
+				}
 				if kind == "deployment_drain" {
 					next.Spot.Deployment.Artifact.Build.DeploymentID = "test-v2"
 					next.Spot.Deployment.MaxUnavailableSlots = 1

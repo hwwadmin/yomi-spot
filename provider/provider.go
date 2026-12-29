@@ -16,6 +16,11 @@ type Provider interface {
 	Terminate(context.Context, TerminateRequest) (Result, error)
 }
 
+// LaunchValidator 可选，在启用资源池前本地校验平台对池标识、部署标识的要求。
+type LaunchValidator interface {
+	ValidateLaunch(protocol.Pool, string) error
+}
+
 // Preflight 是可选的远端预检。只读试算不触发此操作。
 type Preflight interface {
 	Check(context.Context, CreateRequest) (Result, error)

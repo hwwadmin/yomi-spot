@@ -76,6 +76,7 @@ type ExecutionID struct {
 // Execution 仅由骨架与任务源持有。Token 是不透明的领取凭据，不传给业务处理器。
 // 所有权不依赖租约时 ExpiresAt 为零值，Deadline 单独限制业务执行时间。
 type Execution struct {
+	Attempt   int // 本轮实际授予的序号，任务源不提供时为零。
 	ID        ExecutionID
 	Route     protocol.Route
 	DedupKey  string
@@ -171,6 +172,7 @@ type ProgressReporter interface {
 
 // Progress 的 Total 为零表示总量未知。
 type Progress struct {
+	Stage     string // 可选的公开阶段标识，最长 64 字节。
 	Completed int64
 	Total     int64
 	Unit      string

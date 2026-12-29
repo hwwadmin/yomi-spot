@@ -17,7 +17,7 @@ func TestBinding(t *testing.T) {
 			return 3, pgqueue.Loaded, nil
 		},
 		Finish: func(_ context.Context, _ *sql.Tx, _ pgqueue.Row, r pgqueue.TableResult[string]) (pgqueue.WriteResult, error) {
-			if r.AttemptID != "one" || r.Output != "ok" || r.FailureCount != 1 {
+			if r.Execution == nil || r.Execution.Attempt != 2 || r.AttemptID != "one" || r.Output != "ok" || r.NextPriority != -3 || r.FailureCount != 1 {
 				t.Fatal(r)
 			}
 			return pgqueue.Written, nil
@@ -35,6 +35,11 @@ func TestBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
+	for _, opts := range [][]Options{{{Timeout: -1}}, {{}, {}}} {
+		if _, err := OpenSingle(ctx, pgqueue.Binding{}, pgqueue.Table{}, m, func(context.Context, int) (string, error) { return "", nil }, opts...); err != errBinding {
+			t.Fatal(err)
+		}
+	}
 	raw, status, err := b.mapping.Load(ctx, nil, pgqueue.Row{})
 	if err != nil || status != pgqueue.Loaded {
 		t.Fatal(err, status)
@@ -43,7 +48,7 @@ func TestBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = b.mapping.Finish(ctx, nil, pgqueue.Row{}, pgqueue.TableResult[[]byte]{Outcome: task.Succeeded, Output: out, AttemptID: "one", FailureCount: 1})
+	_, err = b.mapping.Finish(ctx, nil, pgqueue.Row{}, pgqueue.TableResult[[]byte]{Execution: &pgqueue.ExecutionInfo{Attempt: 2}, Outcome: task.Succeeded, Output: out, AttemptID: "one", NextPriority: -3, FailureCount: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

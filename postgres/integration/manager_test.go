@@ -132,16 +132,33 @@ func TestTableNoDeadlineAndClaimPruning(t *testing.T) {
 			t.Fatal(r, err)
 		}
 	}
-	_, err = f.b.DB.Exec("UPDATE " + f.b.Schema + ".claims SET prune_after=now()-interval '1 hour'")
+	schema := f.b.Schema
+	_, err = f.b.DB.Exec("UPDATE " + schema + ".claims SET prune_after=now()-interval '1 hour'; INSERT INTO " + schema + ".claims(pool,session_id,request_id,data,prune_after) SELECT pool,session_id,i::text,data,prune_after FROM (SELECT * FROM " + schema + ".claims LIMIT 1)c CROSS JOIN generate_series(1,4100)i")
+	check(t, err)
+	original := request(a.Grants[0])
+	lookup := task.ClaimRequest{Authority: task.Authority{Session: original.Session}, RequestID: original.RequestID, LookupOnly: true}
+	_, err = src.Claim(f.ctx, lookup)
 	check(t, err)
 	_, err = q.Maintenance.Maintain(f.ctx, f.routing.Queue, 2)
 	check(t, err)
 	var n int
 	check(t, f.b.DB.QueryRow("SELECT count(*) FROM "+f.b.Schema+".claims").Scan(&n))
-	if n != 1 {
+	if n != 8 {
 		t.Fatal(n)
 	}
+	_, err = q.Maintenance.Maintain(f.ctx, f.routing.Queue, 1)
+	check(t, err)
+	var until time.Time
+	check(t, f.b.DB.QueryRow("SELECT count(*),min(prune_after) FROM "+schema+".claims").Scan(&n, &until))
+	if n != 1 || until.Before(a.Grants[0].Allowance.ExpiresAt.Add(24*time.Hour-time.Millisecond)) {
+		t.Fatal(n, until)
+	}
 	f.submit(1)
+	late, err := src.Claim(f.ctx, original)
+	check(t, err)
+	if late.Decision != task.NotApplied || late.Execution != nil {
+		t.Fatal(late)
+	}
 	table := f.table
 	table.List = func(context.Context, protocol.QueueRef) (pgqueue.CandidateQuery, error) {
 		return pgqueue.CandidateQuery{SQL: "SELECT id AS task_id,version::text,now() AS deadline FROM " + f.name}, nil

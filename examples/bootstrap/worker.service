@@ -1,0 +1,23 @@
+[Unit]
+Description=Embedded application worker
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/app-releases
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=app-worker
+StateDirectory=app-worker
+WorkingDirectory=/var/lib/app-worker
+ExecStart=/usr/local/bin/app-bootstrap
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=75
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

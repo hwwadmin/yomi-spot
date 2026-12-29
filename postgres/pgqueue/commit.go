@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"math"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/internal/receipt"
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue/internal/txqueue"
 	"github.com/hwwadmin/yomi-spot/task"
 )
@@ -85,6 +87,25 @@ func applyWrite(j *txqueue.Job, r TableResult[[]byte], w WriteResult, now time.T
 	return nil
 }
 
+// 只有 Written 可以发布业务变更。其余明确裁决回滚回调内的写入，保留外层
+// 事务的授权检查和任务决定。错误由调用方回滚整笔事务或过期维护的单行保存点。
+func finishRow(ctx context.Context, t *txqueue.Tx, write func() (WriteResult, error)) (WriteResult, error) {
+	if _, err := t.ExecContext(ctx, "SAVEPOINT spot_finish"); err != nil {
+		return "", err
+	}
+	w, err := write()
+	if err != nil {
+		return "", err
+	}
+	if w != Written {
+		if _, err = t.ExecContext(ctx, "ROLLBACK TO SAVEPOINT spot_finish"); err != nil {
+			return "", err
+		}
+	}
+	_, err = t.ExecContext(ctx, "RELEASE SAVEPOINT spot_finish")
+	return w, err
+}
+
 func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision, error) {
 	switch c.Outcome {
 	case task.Succeeded, task.Retryable, task.Failed, task.Canceled:
@@ -94,7 +115,8 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 	key := digest([]byte(txqueue.Key([]any{c.Outcome, c.Cause, c.ReasonCode, digest(c.Output)})))
 	x := c.Execution
 	d := task.Unknown
-	_, err := e.q.run(ctx, sessionRef(x.ID.Session), true, func(ctx context.Context, t *txqueue.Tx) error {
+	var confirmed task.Outcome
+	_, err := e.q.execution(ctx, x.ID, txqueue.SubmitResult, func(ctx context.Context, t *txqueue.Tx) error {
 		d = task.Lost
 		a, ok, err := authorized(ctx, t, x)
 		if err != nil || !ok {
@@ -105,7 +127,7 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 				if a.End.ContentID != key {
 					return txqueue.ErrConflict
 				}
-				d = task.Applied
+				d, confirmed = task.Applied, a.End.Outcome
 			}
 			return nil
 		}
@@ -120,6 +142,13 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 			return txqueue.ErrStale
 		}
 		r := decideResult(j, c, t.At)
+		if e.q.table != nil {
+			if r.Outcome == task.Retryable {
+				step := e.q.table.RetryPriorityStep
+				r.NextPriority = max(j.Priority, math.MinInt+step) - step
+			}
+			r.Execution = &ExecutionInfo{Worker: a.Execution.ID.Session.Worker, Attempt: a.Execution.Attempt, StartedAt: a.StartedAt, DecidedAt: t.At}
+		}
 		w := Written
 		if e.q.table != nil && j.Cancel {
 			// 取消事务已经由宿主写入领域状态，不再调用 Finish 覆盖新版本。
@@ -129,7 +158,9 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 			if m.Finish == nil {
 				return errInvalid
 			}
-			w, err = m.Finish(ctx, t.Tx, jobRow(j), r)
+			w, err = finishRow(ctx, t, func() (WriteResult, error) {
+				return m.Finish(ctx, t.Tx, jobRow(j), r)
+			})
 			if err != nil {
 				return err
 			}
@@ -144,7 +175,8 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 		j.ActiveID = ""
 		end := txqueue.AttemptEnd{Reason: txqueue.Lost, FailureCount: j.FailureCount}
 		if w == Written {
-			d = task.Applied
+			d, confirmed = task.Applied, r.Outcome
+			end.ReasonCode = r.ReasonCode
 			end.Reason, end.ContentID, end.Outcome, end.Cause, end.RetryAt = txqueue.Submitted, key, r.Outcome, r.Cause, r.RetryAt
 		}
 		a.End = &end
@@ -162,6 +194,9 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 	if err != nil {
 		return task.Unknown, err
 	}
+	if d == task.Applied {
+		receipt.Confirm(ctx, x.ID, confirmed)
+	}
 	return d, nil
 }
 
@@ -175,15 +210,16 @@ func authorized(ctx context.Context, t *txqueue.Tx, x task.Execution) (txqueue.A
 
 func (e *executor) ResolveCommit(ctx context.Context, id task.ExecutionID) (task.Decision, error) {
 	d := task.Lost
-	// 取池写锁等候正在提交的事务退出，先查历史决定。
-	_, err := e.q.run(ctx, sessionRef(id.Session), true, func(ctx context.Context, t *txqueue.Tx) error {
+	var confirmed task.Outcome
+	// 取任务行锁等候正在提交的事务退出，先查历史决定。
+	_, err := e.q.execution(ctx, id, txqueue.UpdateAttempt, func(ctx context.Context, t *txqueue.Tx) error {
 		a, err := t.Attempt(ctx, id)
 		if err != nil {
 			return err
 		}
 		d = task.Lost
 		if a.End != nil && a.End.Reason == txqueue.Submitted {
-			d = task.Applied
+			d, confirmed = task.Applied, a.End.Outcome
 		}
 		if a.End == nil && t.At.Before(a.Execution.ExpiresAt) {
 			d = task.NotApplied
@@ -192,6 +228,9 @@ func (e *executor) ResolveCommit(ctx context.Context, id task.ExecutionID) (task
 	})
 	if err != nil {
 		return task.Unknown, err
+	}
+	if d == task.Applied {
+		receipt.Confirm(ctx, id, confirmed)
 	}
 	return d, nil
 }

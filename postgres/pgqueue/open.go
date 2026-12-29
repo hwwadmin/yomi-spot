@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/internal/matching"
@@ -57,12 +58,14 @@ func openDB(ctx context.Context, b Binding, kind string) (txqueue.DB, error) {
 }
 
 type queue struct {
-	db           txqueue.DB
-	lease, valid time.Duration
-	table        *Table
-	routes       map[protocol.TaskType]protocol.Route
-	mappings     map[protocol.TaskType]Mapping[[]byte, []byte]
-	finalizers   map[protocol.TaskType]Finalizer
+	columns        atomic.Pointer[candidateColumns]
+	lastAllocation atomic.Pointer[task.Allocation]
+	db             txqueue.DB
+	lease, valid   time.Duration
+	table          *Table
+	routes         map[protocol.TaskType]protocol.Route
+	mappings       map[protocol.TaskType]Mapping[[]byte, []byte]
+	finalizers     map[protocol.TaskType]Finalizer
 }
 
 func routesFor(r task.Routing, scope protocol.QueueScope) (map[protocol.TaskType]protocol.Route, error) {
@@ -96,9 +99,11 @@ func open(ctx context.Context, b Binding, table *Table) (*queue, error) {
 		q.valid = DefaultSampleValidity
 	}
 	if table != nil {
-		if table.List == nil {
+		if table.RetryPriorityStep < 0 || table.List == nil || table.ParallelClaims && (!table.UniqueCandidates || len(table.Routing.Routes) != 1) {
 			return nil, errInvalid
 		}
+		q.db.Parallel = table.ParallelClaims
+		q.db.SingleRowFinish = table.SingleRowFinish
 		table.Routing.Routes = slices.Clone(table.Routing.Routes)
 		q.routes, err = routesFor(table.Routing, db.Scope)
 		if err != nil {
@@ -113,6 +118,13 @@ func (q *queue) run(ctx context.Context, ref protocol.QueueRef, write bool, fn f
 		return txqueue.RolledBack, txqueue.ErrScope
 	}
 	return q.db.Run(ctx, ref, write, fn)
+}
+func (q *queue) execution(ctx context.Context, id task.ExecutionID, access txqueue.Access, fn func(context.Context, *txqueue.Tx) error) (txqueue.Status, error) {
+	ref := sessionRef(id.Session)
+	if q.table != nil && q.table.Routing.Queue != ref {
+		return txqueue.RolledBack, txqueue.ErrScope
+	}
+	return q.db.Execution(ctx, ref, id, access, fn)
 }
 func (q *queue) Scope() protocol.QueueScope { return q.db.Scope }
 func (q *queue) scheduler() task.Scheduler {
@@ -149,8 +161,14 @@ func BindFinalizer[I, O any](m Mapping[I, O]) (Finalizer, error) {
 	}}, nil
 }
 
-// OpenMappedScheduler 复用单类型的业务映射，自动绑定过期写回。
+// OpenMappedScheduler 复用单类型的业务映射。未提供 Finish 时只允许无截止时间的候选。
 func OpenMappedScheduler[I, O any](ctx context.Context, b Binding, table Table, m Mapping[I, O]) (task.Scheduler, error) {
+	if len(table.Routing.Routes) != 1 || table.Routing.Routes[0].Type != m.Definition.Type {
+		return task.Scheduler{}, errInvalid
+	}
+	if m.Finish == nil {
+		return OpenTableScheduler(ctx, b, table)
+	}
 	f, err := BindFinalizer(m)
 	if err != nil {
 		return task.Scheduler{}, err

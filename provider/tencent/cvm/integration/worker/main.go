@@ -3,11 +3,13 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/hwwadmin/yomi-spot/provider/tencent/cvm/integration/internal/smoke"
@@ -20,6 +22,14 @@ func main() {
 	var c smoke.NodeConfig
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		log.Fatal("worker binding unavailable")
+	}
+	key, err := os.ReadFile("/etc/yomi-smoke/release.pub")
+	if err != nil {
+		log.Fatal("release key unavailable")
+	}
+	c.PublicKey, err = hex.DecodeString(strings.TrimSpace(string(key)))
+	if err != nil {
+		log.Fatal("invalid release key")
 	}
 	g, err := guest.New(guest.Config{})
 	if err != nil {

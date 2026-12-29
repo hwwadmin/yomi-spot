@@ -24,6 +24,7 @@ func (m *member) alive(at time.Time, timeout time.Duration) bool {
 func (p *pool) plan(ctx context.Context) (planner.Decision, state.ScalingHistory, error) {
 	req := task.SampleRequest{Queue: p.config.Routing.Queue, SampleID: protocol.NewID()}
 	in := planner.Input{Complete: true, At: time.Now()}
+	sampled := p.deps.Queue.Demand != nil && (p.config.Spot == nil || p.config.Spot.FixedDemandSlots == nil)
 	joined := map[string]bool{}
 	for _, m := range p.ordered() {
 		if !m.alive(in.At, p.policy.HeartbeatTimeout) {
@@ -32,14 +33,14 @@ func (p *pool) plan(ctx context.Context) (planner.Decision, state.ScalingHistory
 		h := m.Latest
 		spot := m.ID.Worker.Source == protocol.Spot
 		stopped := spot && m.Issued.Intent == protocol.Drain && h.Applied.Version == m.Issued.Version && h.Applied.ClaimsStopped
-		if !stopped && (h.Phase != protocol.Ready || m.intent != protocol.Run) {
+		if !stopped && (h.Phase != protocol.Ready || m.intent != protocol.Run || p.maintained(m.ID.Worker)) {
 			continue
 		}
 		if spot {
 			joined[m.ID.Worker.ID] = true
 		}
 		idle := h.Occupied.Empty()
-		if idle && p.deps.Queue.Occupancy != nil {
+		if !sampled && idle && p.deps.Queue.Occupancy != nil {
 			active, err := p.deps.Queue.Occupancy.Active(ctx, m.ID)
 			idle = err == nil && len(active) == 0
 		}
@@ -68,9 +69,17 @@ func (p *pool) plan(ctx context.Context) (planner.Decision, state.ScalingHistory
 	}
 	fixed := p.config.Spot != nil && p.config.Spot.FixedDemandSlots != nil
 	if p.deps.Queue.Demand != nil && !fixed {
-		d, err := p.deps.Queue.Demand.Sample(ctx, req)
+		var d task.Demand
+		err := p.waitIO(func() error { var err error; d, err = p.deps.Queue.Demand.Sample(ctx, req); return err })
 		if err != nil || d.Queue != req.Queue || d.SampleID != req.SampleID {
 			return planner.Decision{}, p.snapshot.Scaling, errSample
+		}
+		// Included 与需求同一快照。这里只作计划，真正销毁前仍核对各代执行权。
+		for i := range in.Workers {
+			w := &in.Workers[i]
+			used := d.Included[w.Admission.Session]
+			w.IdleVerified = w.IdleVerified && used != nil && len(used) == 0
+			w.RecycleEligible = w.RecycleEligible && w.IdleVerified
 		}
 		in.Demand = d
 	} else {
@@ -86,15 +95,25 @@ func (p *pool) plan(ctx context.Context) (planner.Decision, state.ScalingHistory
 		return planner.Decision{SampleID: req.SampleID, Quotas: map[protocol.Session]planner.SessionQuota{}}, p.snapshot.Scaling, nil
 	}
 	d, h, err := planScaling(p.config, p.deps.Providers, in, p.snapshot)
+	// 零在线成员时仍可估算冷启动。停领或恢复中的在线容量未经复检，不能据此推断需要购机。
+	if p.snapshot.Pause.Claims {
+		d.Blockers = append(d.Blockers, "claims_paused")
+	}
+	for _, m := range p.members {
+		if m.intent != protocol.Run || p.maintained(m.ID.Worker) {
+			continue
+		}
+		paused := p.snapshot.Pause.Claims && m.alive(in.At, p.policy.HeartbeatTimeout) && m.Issued.Intent == protocol.Pause
+		if paused || in.At.Before(m.resumeUntil) {
+			d.Create = nil
+			d.Blockers = append(d.Blockers, "awaiting_worker_checks")
+			h = p.snapshot.Scaling
+			break
+		}
+	}
 	if p.deploymentBlocked() {
 		d.Create = nil
 		d.Blockers = append(d.Blockers, "deployment_failures")
-	}
-	if p.paused {
-		d.Create = nil
-		d.Drain = nil
-		d.Resume = nil
-		d.Recycle = nil
 	}
 	return d, h, err
 }
@@ -107,7 +126,13 @@ func (p *pool) desired(m *member, d planner.Decision) protocol.Command {
 	if c.Intent == protocol.Run && (m.draining || slices.Contains(d.Drain, m.ID)) && !slices.Contains(d.Resume, m.ID) {
 		c.Intent = protocol.Drain
 	}
-	if c.Intent == protocol.Run && m.alive(time.Now(), p.policy.HeartbeatTimeout) && m.Latest.Phase == protocol.Ready {
+	if c.Intent == protocol.Run && (p.snapshot.Pause.Claims || p.maintained(m.ID.Worker)) {
+		// 新竞价进程仍须用无许可 Run 完成首次自检。Pause 回执不能证明就绪。
+		if m.instance == nil || m.Latest != nil && m.Latest.Phase != protocol.Checking {
+			c.Intent = protocol.Pause
+		}
+	}
+	if c.Intent == protocol.Run && !p.snapshot.Pause.Claims && m.alive(time.Now(), p.policy.HeartbeatTimeout) && m.Latest.Phase == protocol.Ready {
 		a := protocol.Allowance{Capacity: m.capacity, Quota: m.capacity.Slots, MaxPrefetch: min(m.Latest.Offer.MaxPrefetch, p.config.Claims.MaxPrefetch)}
 		if m.ID.Worker.Source == protocol.Spot {
 			q := d.Quotas[m.ID]
@@ -143,7 +168,12 @@ func (p *pool) install(ctx context.Context, a task.Allocation, conditions []task
 	req := task.AdmissionRequest{Allocation: a, IfStalled: conditions}
 	req.Review = task.BindReview(req, p.lease.ExpiresAt, p.config.Claims.ResidentResponseTimeout)
 	p.proposedRevision = max(p.proposedRevision, a.ID.Revision)
-	receipt, err := p.deps.Queue.Admission.ApplyAdmission(ctx, req)
+	var receipt task.AdmissionReceipt
+	err := p.waitIO(func() error {
+		var err error
+		receipt, err = p.deps.Queue.Admission.ApplyAdmission(ctx, req)
+		return err
+	})
 	if err != nil || receipt.ID != a.ID || receipt.Queue != a.Queue || receipt.ReviewVersion == "" || receipt.ObservedAt.IsZero() || !time.Now().Before(p.lease.ExpiresAt) {
 		return task.AdmissionReceipt{}, errAdmission
 	}
@@ -189,7 +219,12 @@ func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
 		if unknown > 0 || !reflect.DeepEqual(a, p.allocation) {
 			a.ID = next
 		}
-		receipt, err := p.install(ctx, a, nil)
+		// 首次、撤权、未知结果和有常驻等待窗口的复核一律交给数据库确认。
+		var receipt task.AdmissionReceipt
+		var err error
+		if a.ID != p.allocation.ID || p.config.Claims.ResidentResponseTimeout != 0 || p.snapshot.Pause.Claims || a.ID.Epoch != p.lease.Epoch {
+			receipt, err = p.install(ctx, a, nil)
+		}
 		if err != nil {
 			return err
 		}
@@ -206,7 +241,7 @@ func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
 				if m == nil || m.ID != r.Session {
 					continue
 				}
-				m.intent = protocol.Pause
+				p.pauseResident(m, time.Now(), "resident_stalled")
 				commands[m.ID] = p.desired(m, d)
 			}
 		}
@@ -242,12 +277,28 @@ func estimate(d planner.Decision) *Estimate {
 }
 
 func (p *pool) schedule(ctx context.Context) error {
+	// 纯常驻池不采购。无需为了计算恒为零的采购量读取业务表。
+	if p.config.Spot == nil {
+		p.blockers = nil
+		return p.authorize(ctx, planner.Decision{Quotas: map[protocol.Session]planner.SessionQuota{}})
+	}
 	d, h, err := p.plan(ctx)
 	if err != nil {
 		return errSample
 	}
+	if p.snapshot.Pause.Scaling || p.snapshot.Pause.Claims || p.freezeCloud {
+		d.Create, d.Drain, d.Resume, d.Recycle = nil, nil, nil, nil
+		h = p.snapshot.Scaling
+	}
 	p.blockers = slices.Clone(d.Blockers)
 	p.estimate = estimate(d)
+	if len(d.Create)+len(d.Drain)+len(d.Recycle)+len(d.Blockers) > 0 {
+		ev := Event{Code: "scaling", Create: len(d.Create), Drain: len(d.Drain), Recycle: len(d.Recycle), MissingSlots: d.MissingSlots}
+		if len(d.Blockers) > 0 {
+			ev.ReasonCode = d.Blockers[0]
+		}
+		p.emit(ev)
+	}
 	if d.Quotas == nil {
 		return nil
 	}
@@ -279,6 +330,13 @@ func (p *pool) schedule(ctx context.Context) error {
 }
 
 func retryDelays(r RetryPolicy) []time.Duration {
+	if len(r.Delays) > 0 {
+		out := slices.Clone(r.Delays)
+		for len(out) < r.MaxAttempts-1 {
+			out = append(out, out[len(out)-1])
+		}
+		return out
+	}
 	delays := make([]time.Duration, 0, max(0, r.MaxAttempts-1))
 	delay := r.InitialBackoff
 	for i := 1; i < r.MaxAttempts; i++ {

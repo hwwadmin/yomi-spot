@@ -2,9 +2,11 @@ package execution
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/internal/receipt"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/task"
 )
@@ -51,9 +53,12 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 	j.stage = "running"
 	ctx, cancel := context.WithCancel(e.ctx)
 	j.cancel = cancel
+	interval := e.limits.ProgressInterval
+	commitBudget := min(e.renewBefore, e.limits.CommitTimeout)
 	e.mu.Unlock()
 	defer cancel()
 	if expired(x.ExpiresAt) {
+		e.emit("ownership_lost", x, "")
 		return
 	}
 	if !allowed || r.Payload == nil {
@@ -76,16 +81,27 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 	}
 	out := make(chan task.Completion, 1)
 	original := x
-	go func() { out <- e.handle(ctx, original, r.Payload.Input, e.reporter(j)) }()
+	e.emit("started", original, "")
+	go func() {
+		report, stop := coalesceProgress(ctx, interval, e.reporter(j))
+		result := e.handle(ctx, original, r.Payload.Input, report)
+		stop()
+		e.emit("handler_finished", original, result.Outcome)
+		out <- result
+	}()
 	var done task.Completion
 	var pending task.Renewal
+	refresh := false
 	renewer, canRenew := e.source.(task.Renewer)
 	for {
 		var timer <-chan time.Time
 		if !x.ExpiresAt.IsZero() {
 			delay := time.Until(x.ExpiresAt)
 			if canRenew {
-				if pending.RequestID != "" {
+				if refresh {
+					delay = 0
+					refresh = false
+				} else if pending.RequestID != "" {
 					delay = min(delay, 20*time.Millisecond)
 				} else if delay > e.renewBefore {
 					delay -= e.renewBefore
@@ -98,6 +114,12 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 		select {
 		case done = <-out:
 			out = nil
+			// 接近租约边界时，先确认一次续租再提交。只在收到处理结果时触发，
+			// 不并行执行续租和提交，未知续租仍使用原请求查证。
+			if left := time.Until(x.ExpiresAt); canRenew && pending.RequestID == "" && ctx.Err() == nil && left > 0 && left <= commitBudget && done.Outcome != ReturnForCapacity {
+				pending = task.Renewal{Execution: x, RequestID: protocol.NewID()}
+				refresh = true
+			}
 		case <-ctx.Done():
 			cancel()
 			if out != nil {
@@ -106,6 +128,7 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 			}
 		case <-timer:
 			if expired(x.ExpiresAt) || !canRenew {
+				e.emit("ownership_lost", x, "")
 				cancel()
 				if out != nil {
 					<-out
@@ -119,9 +142,13 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 			j.renewal = pending.RequestID
 			e.mu.Unlock()
 			call, stop := context.WithDeadline(ctx, x.ExpiresAt)
-			updated, d, _ := renewer.Renew(call, pending)
+			updated, d, err := renewer.Renew(call, pending)
+			if err != nil {
+				e.emit("renew_error", x, "")
+			}
 			stop()
 			if d == task.Lost || expired(x.ExpiresAt) {
+				e.emit("ownership_lost", x, "")
 				cancel()
 				if out != nil {
 					<-out
@@ -145,6 +172,11 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 	revoked, interrupted := j.revoked, e.interrupted
 	e.mu.Unlock()
 	if expired(x.ExpiresAt) || revoked == task.Revoked || pending.RequestID != "" {
+		if revoked == task.Revoked || expired(x.ExpiresAt) {
+			e.emit("ownership_lost", x, "")
+		} else {
+			e.emit("renew_unknown", x, "")
+		}
 		return
 	}
 	if interrupted || e.ctx.Err() != nil {
@@ -169,6 +201,8 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 
 func expired(t time.Time) bool { return !t.IsZero() && !time.Now().Before(t) }
 
+var ErrProgressUnavailable = errors.New("worker progress temporarily unavailable")
+
 func (e *Executor) reporter(j *job) func(context.Context, task.Progress) error {
 	p, ok := e.source.(task.ProgressReporter)
 	if !ok {
@@ -177,10 +211,17 @@ func (e *Executor) reporter(j *job) func(context.Context, task.Progress) error {
 	return func(ctx context.Context, progress task.Progress) error {
 		e.mu.Lock()
 		x := j.x
-		valid := e.jobs[j.key.RequestID] == j && j.stage == "running" && j.revoked == "" && j.renewal == "" && !e.interrupted && !e.watchDown
+		valid := e.jobs[j.key.RequestID] == j && j.stage == "running" && j.revoked == "" && !e.interrupted
+		unavailable := j.renewal != "" || e.watchDown
 		e.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !valid || expired(x.ExpiresAt) {
 			return context.Canceled
+		}
+		if unavailable {
+			return ErrProgressUnavailable
 		}
 		return p.ReportProgress(ctx, x, progress)
 	}
@@ -189,6 +230,8 @@ func (e *Executor) reporter(j *job) func(context.Context, task.Progress) error {
 func (e *Executor) commit(j *job, result task.Completion) {
 	resolver, ok := e.source.(task.Resolver)
 	verify := false
+	// 前两次快速查证，持续不可用时逐步退避。
+	delay := 10 * time.Millisecond
 	for {
 		e.mu.Lock()
 		j.stage = "commit"
@@ -198,21 +241,56 @@ func (e *Executor) commit(j *job, result task.Completion) {
 		revoked := j.revoked
 		e.mu.Unlock()
 		if (!verify || !ok) && (revoked == task.Revoked || expired(result.Execution.ExpiresAt)) {
+			if !verify {
+				e.emit("ownership_lost", result.Execution, "")
+			}
 			return
 		}
 		call, cancel := e.operation()
+		var confirmed <-chan task.Outcome
+		if e.Observe != nil {
+			call, confirmed = receipt.Capture(call, result.Execution.ID)
+		}
 		var d task.Decision
+		var err error
 		if verify && ok {
-			d, _ = resolver.ResolveCommit(call, result.Execution.ID)
+			d, err = resolver.ResolveCommit(call, result.Execution.ID)
+			if err != nil {
+				e.emit("resolve_error", result.Execution, "")
+			}
 		} else {
-			d, _ = e.source.Commit(call, result)
+			d, err = e.source.Commit(call, result)
+			if err != nil {
+				e.emit("commit_error", result.Execution, "")
+			}
 		}
 		cancel()
-		if d == task.Applied || d == task.Lost {
+		switch d {
+		case task.Applied:
+			var out task.Outcome
+			select {
+			case out = <-confirmed:
+			default:
+			}
+			e.emit("committed", result.Execution, out)
 			return
+		case task.Lost:
+			e.emit("ownership_lost", result.Execution, "")
+			return
+		case task.NotApplied:
+			verify = false
+		default:
+			if !verify {
+				e.emit("commit_unknown", result.Execution, "")
+			}
+			verify = true
 		}
-		verify = d != task.NotApplied
-		if !wait(e.ctx, 20*time.Millisecond) {
+		pause := max(20*time.Millisecond, delay)
+		delay = min(time.Second, delay*2)
+		if !verify && !result.Execution.ExpiresAt.IsZero() {
+			pause = min(pause, max(0, time.Until(result.Execution.ExpiresAt)))
+		}
+		if !wait(e.ctx, pause) {
 			return
 		}
 	}
@@ -228,13 +306,22 @@ func (e *Executor) release(j *job, x task.Execution) {
 		revoked := j.revoked
 		e.mu.Unlock()
 		if revoked == task.Revoked {
+			e.emit("ownership_lost", x, "")
 			return
 		}
 		if ok {
 			ctx, cancel := e.operation()
-			d, _ := r.Release(ctx, x)
+			d, err := r.Release(ctx, x)
 			cancel()
-			if d == task.Applied || d == task.Lost {
+			if err != nil {
+				e.emit("release_error", x, "")
+			}
+			if d == task.Applied {
+				e.emit("released", x, "")
+				return
+			}
+			if d == task.Lost {
+				e.emit("ownership_lost", x, "")
 				return
 			}
 		} else if x.ExpiresAt.IsZero() {
@@ -278,6 +365,8 @@ func (e *Executor) check(v task.Revocations, j *job) bool {
 				e.revoke(j, owned)
 				if owned == task.CancelRequested {
 					e.commit(j, task.Completion{Execution: x, Outcome: task.Canceled})
+				} else {
+					e.emit("ownership_lost", x, "")
 				}
 				return false
 			}

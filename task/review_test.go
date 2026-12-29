@@ -137,3 +137,20 @@ func TestReviewInvalid(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestAllocationCloneIsolated(t *testing.T) {
+	a := facts().Allocation
+	a.RetryDelays = []time.Duration{}
+	a.RetryByCode = map[string][]time.Duration{"retry": {time.Second}}
+	a.Grants[1].Allowance.RouteQuotas = []protocol.RouteUsage{{Route: route, Slots: 1}}
+	copy := a.Clone()
+	if !reflect.DeepEqual(a, copy) {
+		t.Fatal("lost fields")
+	}
+	copy.Grants[0].Allowance.Capacity.Routes[0] = other
+	copy.Grants[1].Allowance.RouteQuotas[0].Slots++
+	copy.RetryByCode["retry"][0]++
+	if a.Grants[0].Allowance.Capacity.Routes[0] != route || a.Grants[1].Allowance.RouteQuotas[0].Slots != 1 || a.RetryByCode["retry"][0] != time.Second {
+		t.Fatal("nested alias")
+	}
+}

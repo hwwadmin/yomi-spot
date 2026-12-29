@@ -17,6 +17,14 @@ import (
 )
 
 func normalizeRetry(r *RetryPolicy) error {
+	if len(r.Delays) > 0 {
+		if r.InitialBackoff != 0 || r.MaxBackoff != 0 || r.MaxAttempts != 0 && r.MaxAttempts < len(r.Delays)+1 || slices.ContainsFunc(r.Delays, func(d time.Duration) bool { return d <= 0 }) {
+			return errPool
+		}
+		r.MaxAttempts = max(r.MaxAttempts, len(r.Delays)+1)
+		r.Delays = slices.Clone(r.Delays)
+		return nil
+	}
 	if r.MaxAttempts < 0 || r.InitialBackoff < 0 || r.MaxBackoff < 0 {
 		return errPool
 	}
@@ -37,10 +45,18 @@ func normalizeRetry(r *RetryPolicy) error {
 	return nil
 }
 
+// ValidatePool 执行与 ApplyPool 一致的本地预检，不获取租约、不访问云端、不启用调度。
+func ValidatePool(config Config, c PoolConfig, d PoolDependencies) error {
+	if err := defaults(&config); err != nil {
+		return err
+	}
+	return configure(&c, &d, config)
+}
+
 func configure(c *PoolConfig, d *PoolDependencies, config Config) error {
 	t := config.Timing
 	q := c.Routing.Queue
-	if q.Scope == "" || q.Pool.Name == "" || q.Pool.Namespace == "" || len(c.Routing.Routes) == 0 {
+	if c.EndedNodeRetention < 0 || q.Scope == "" || q.Pool.Name == "" || q.Pool.Namespace == "" || len(c.Routing.Routes) == 0 {
 		return errPool
 	}
 	c.Routing.Routes = slices.Clone(c.Routing.Routes)
@@ -102,7 +118,7 @@ func configure(c *PoolConfig, d *PoolDependencies, config Config) error {
 	if c.Claims.Mode == protocol.AtomicReservation && c.Claims.ResidentResponseTimeout == 0 {
 		c.Claims.ResidentResponseTimeout = 2 * t.ReconcileInterval
 	}
-	if a.UsesRetryPlan && a.Admission == nil || !a.UsesRetryPlan && c.Retry != (RetryPolicy{}) {
+	if a.UsesRetryPlan && a.Admission == nil || !a.UsesRetryPlan && !reflect.DeepEqual(c.Retry, RetryPolicy{}) {
 		return errPool
 	}
 	if !a.UsesRetryPlan && len(c.RetryByCode) > 0 {
@@ -150,14 +166,23 @@ func configure(c *PoolConfig, d *PoolDependencies, config Config) error {
 		spot.Deployment.Artifact.Features = slices.Clone(spot.Deployment.Artifact.Features)
 		spot.Deployment.RequiredFeatures = slices.Clone(spot.Deployment.RequiredFeatures)
 		c.Spot = &spot
-		if _, err := scalingCandidates(*c, d.Providers, time.Now()); err != nil {
+		choices, err := scalingCandidates(*c, d.Providers, time.Now())
+		if err != nil {
 			return err
+		}
+		if len(choices) == 0 {
+			return scalingError("Providers.Candidates")
 		}
 	}
 	d.Providers = slices.Clone(d.Providers)
 	for i, b := range d.Providers {
 		if b.Provider == nil || b.Provider.Validate(b.Profile) != nil {
 			return errPool
+		}
+		if check, ok := b.Provider.(provider.LaunchValidator); ok && c.Spot != nil {
+			if err := check.ValidateLaunch(q.Pool, c.Spot.Deployment.Artifact.Build.DeploymentID); err != nil {
+				return errPool
+			}
 		}
 		b.Profile.Candidates = slices.Clone(b.Profile.Candidates)
 		b.Workloads = maps.Clone(b.Workloads)
@@ -180,37 +205,23 @@ func (e *runtime) ApplyPool(ctx context.Context, c PoolConfig, d PoolDependencie
 		q := c.Routing.Queue
 		p := l.current
 		if p == nil {
-			lease, err := e.store.Acquire(ctx, q.Pool, e.config.ControllerID, e.config.Timing.LeaseDuration)
+			var err error
+			p, err = acquirePool(ctx, e.store, e.config, c, d, e.events)
 			if err != nil {
-				return errOwnership
+				return err
 			}
-			ok := false
-			defer func() {
-				if !ok {
-					_ = e.store.Release(ctx, lease)
+			if c.StartPaused || p.snapshot.Pause.Claims {
+				next := p.snapshot.Pause
+				if c.StartPaused {
+					next = state.Pause{Scaling: true, Claims: true}
 				}
-			}()
-			if lease.Pool != q.Pool || lease.Holder != e.config.ControllerID || lease.Epoch == 0 || !lease.ExpiresAt.After(time.Now()) {
-				return errOwnership
-			}
-			snap, err := e.store.Read(ctx, q.Pool)
-			if err != nil || snap.Pool != q.Pool || snap.QueueScope != "" && snap.QueueScope != q.Scope {
-				return errOwnership
-			}
-			if d.Queue.Compatibility != nil {
-				types, err := d.Queue.Compatibility.UnfinishedTypes(ctx, q)
-				if err != nil || !covers(c, types) {
-					return errOwnership
-				}
-			}
-			p = &pool{lease: lease, store: e.store, snapshot: snap, policy: e.config.Timing, versions: e.config.Versions,
-				members: make(map[protocol.WorkerID]*member), boots: make(map[protocol.WorkerID]map[string]bool), pending: make(map[string]protocol.Capacity)}
-			if snap.QueueScope == "" {
-				if err = p.commit(ctx, state.Change{QueueChange: &state.QueueChange{To: q.Scope, OperationID: protocol.NewID()}}); err != nil {
+				if err = p.setPause(ctx, next); err != nil {
+					cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.config.Timing.ShutdownTimeout)
+					defer cancel()
+					_ = p.store.Release(cleanup, p.lease)
 					return err
 				}
 			}
-			ok = true
 		} else {
 			if q != p.config.Routing.Queue || !time.Now().Before(p.lease.ExpiresAt) {
 				return errOwnership
@@ -303,4 +314,46 @@ func (p *pool) provider(scope provider.Scope) provider.Provider {
 		}
 	}
 	return nil
+}
+
+// 首次启动与失租接管必须走同一套范围和兼容性校验。旧会话只用于身份核对。
+func acquirePool(ctx context.Context, store state.Store, cfg Config, c PoolConfig, d PoolDependencies, events chan<- Event) (*pool, error) {
+	q := c.Routing.Queue
+	lease, err := store.Acquire(ctx, q.Pool, cfg.ControllerID, cfg.Timing.LeaseDuration)
+	if err != nil {
+		return nil, errOwnership
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Timing.ShutdownTimeout)
+			defer cancel()
+			_ = store.Release(cleanup, lease)
+		}
+	}()
+	if lease.Pool != q.Pool || lease.Holder != cfg.ControllerID || lease.Epoch == 0 || !lease.ExpiresAt.After(time.Now()) {
+		return nil, errOwnership
+	}
+	snap, err := store.Read(ctx, q.Pool)
+	if err != nil || snap.Pool != q.Pool || snap.QueueScope != "" && snap.QueueScope != q.Scope {
+		return nil, errOwnership
+	}
+	if d.Queue.Compatibility != nil {
+		types, err := d.Queue.Compatibility.UnfinishedTypes(ctx, q)
+		if err != nil || !covers(c, types) {
+			return nil, errOwnership
+		}
+	}
+	p := &pool{config: c, deps: d, events: events, lease: lease, store: store, snapshot: snap, policy: cfg.Timing, versions: cfg.Versions,
+		members: make(map[protocol.WorkerID]*member), boots: make(map[protocol.WorkerID]map[string]bool), pending: make(map[string]protocol.Capacity)}
+	if snap.QueueScope == "" {
+		if err = p.commit(ctx, state.Change{QueueChange: &state.QueueChange{To: q.Scope, OperationID: protocol.NewID()}}); err != nil {
+			return nil, err
+		}
+	}
+	if !lease.ExpiresAt.After(time.Now()) {
+		return nil, errOwnership
+	}
+	ok = true
+	return p, nil
 }

@@ -24,16 +24,38 @@ func (m *member) matches(i Identity, id protocol.Session) bool {
 
 func (p *pool) owned(ctx context.Context, n state.Node) bool { return p.verified(ctx, n, false) }
 func (p *pool) verified(ctx context.Context, n state.Node, allowStopped bool) bool {
+	return p.verifyOwner(ctx, n, allowStopped) == nil
+}
+
+// 读取延迟与明确拒绝分开。两者均不得产生会话、许可或云写入。
+func (p *pool) verifyOwner(ctx context.Context, n state.Node, allowStopped bool) error {
 	cloud := p.provider(n.Scope)
 	if cloud == nil || n.Instance == nil || n.Owner.Pool != p.lease.Pool {
-		return false
+		return errOwnership
 	}
-	inventory, err := cloud.Observe(ctx, []protocol.InstanceID{*n.Instance})
-	if err != nil || !inventory.Complete || len(inventory.Instances) != 1 {
-		return false
+	var inventory provider.Inventory
+	err := p.waitIO(func() error {
+		var err error
+		inventory, err = cloud.Observe(ctx, []protocol.InstanceID{*n.Instance})
+		return err
+	})
+	if err != nil || !inventory.Complete || inventory.ObservedAt.IsZero() || inventory.ObservedAt.Before(n.ObservedAt) || len(inventory.Instances) == 0 {
+		return protocol.ErrUnavailable
 	}
 	x := inventory.Instances[0]
-	return x.Instance == *n.Instance && x.Owner != nil && *x.Owner == n.Owner && (x.State == provider.Running || allowStopped && x.State == provider.Stopped)
+	if len(inventory.Instances) != 1 || x.Instance != *n.Instance || x.Owner != nil && *x.Owner != n.Owner {
+		return errOwnership
+	}
+	if x.State != provider.Running && !(allowStopped && x.State == provider.Stopped) {
+		if x.State == provider.Provisioning || x.State == provider.InstanceUnknown {
+			return protocol.ErrUnavailable
+		}
+		return errOwnership
+	}
+	if x.Owner == nil {
+		return protocol.ErrUnavailable
+	}
+	return nil
 }
 
 func (p *pool) identify(ctx context.Context, i Identity, r protocol.Registration) (protocol.WorkerID, protocol.Capacity, error) {
@@ -55,16 +77,31 @@ func (p *pool) identify(ctx context.Context, i Identity, r protocol.Registration
 				return id, protocol.Capacity{}, errOwnership
 			}
 		}
+		scope := provider.Scope{Provider: i.Instance.Provider, Account: i.Instance.Account, Region: i.Instance.Region}
+		waiting := false
 		for _, n := range p.snapshot.Nodes {
-			if n.Instance == nil || *n.Instance != *i.Instance || n.Phase == state.Terminating || n.Phase == state.Ended {
+			// 创建回执丢失时，先等对账建立绑定。禁止按来访者自报的实例认领占位。
+			if n.Instance == nil && n.Phase == state.Creating && n.Scope == scope && p.deploymentID(n) == r.Build.DeploymentID && time.Now().Before(n.ReservedAt.Add(d.ReadyTimeout)) {
+				waiting = true
+			}
+			if n.Instance == nil || *n.Instance != *i.Instance || n.Phase == state.Ended {
 				continue
 			}
 			cap, ok := p.pending[n.Owner.NodeID]
-			if !ok || p.deploymentID(n) != r.Build.DeploymentID || n.AnomalyCode == "spot_interrupted" || p.startupFailure(n, time.Now()) != "" || !p.owned(ctx, n) {
+			if !ok || n.Phase == state.Terminating || p.deploymentID(n) != r.Build.DeploymentID || n.AnomalyCode == "spot_interrupted" || p.startupFailure(n, time.Now()) != "" {
+				return id, cap, errOwnership
+			}
+			if err := p.verifyOwner(ctx, n, false); err != nil {
+				return id, cap, err
+			}
+			if p.startupFailure(n, time.Now()) != "" {
 				return id, cap, errOwnership
 			}
 			id.ID = n.Owner.NodeID
 			return id, cap, nil
+		}
+		if waiting {
+			return id, protocol.Capacity{}, protocol.ErrUnavailable
 		}
 	}
 	return id, protocol.Capacity{}, errOwnership
@@ -82,7 +119,7 @@ func (p *pool) latestSession(id protocol.WorkerID) state.Session {
 
 func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registration) (protocol.Registered, error) {
 	var reply protocol.Registered
-	err := e.withPool(ctx, r.Pool, func(p *pool) error {
+	err := e.withSession(ctx, r.Pool, r.Source, func(p *pool) error {
 		v, ok := p.versions.Negotiate(r.Versions)
 		mode := p.config.Claims.Mode
 		if !ok || r.BootID == "" || r.HeartbeatInterval <= 0 || r.HeartbeatInterval >= p.policy.HeartbeatTimeout || r.HeartbeatInterval >= p.policy.PermitDuration ||
@@ -129,7 +166,13 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 				gen = max(gen, m.ID.Generation+1)
 			}
 			sid := protocol.Session{Scope: p.config.Routing.Queue.Scope, Worker: id, ID: protocol.NewID(), Generation: gen, BootID: r.BootID}
+			if id.Source == protocol.Spot && p.retiring(id.ID) {
+				intent = protocol.Drain
+			}
 			cmd := protocol.Command{Session: sid, Version: 1, Intent: intent}
+			if (p.snapshot.Pause.Claims || p.maintained(id)) && intent == protocol.Run && id.Source == protocol.Resident {
+				cmd.Intent = protocol.Pause
+			}
 			m = &member{Current: session.Current{ID: sid, Issued: cmd, Claims: r.Claims, Mode: mode, ReceivedAt: time.Now()}, principal: i.Principal,
 				maximum: maximum, capacity: cap, build: r.Build, intent: intent}
 			if i.Instance != nil {
@@ -137,7 +180,7 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 				m.instance = &x
 			}
 			rec := state.Session{ID: sid, Build: r.Build, Phase: protocol.Registering, RequestedIntent: intent, CommandVersion: 1}
-			if err := p.commit(ctx, state.Change{Sessions: []state.Session{rec}}); err != nil {
+			if err := p.recordSession(ctx, rec); err != nil {
 				return err
 			}
 
@@ -146,7 +189,7 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 			}
 			p.boots[id][r.BootID] = true
 			p.members[id] = m
-			p.nextReview = time.Time{}
+			p.reviewSoon()
 		}
 		reply = protocol.Registered{Version: v, Mode: m.Mode, Session: m.ID, Command: m.Issued.Clone()}
 		if r.Source == protocol.Spot {
@@ -154,12 +197,15 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 		}
 		return nil
 	})
-	return reply, err
+	if err != nil {
+		return protocol.Registered{}, err
+	}
+	return reply, nil
 }
 
 func (e *runtime) Heartbeat(ctx context.Context, i Identity, h protocol.Heartbeat) (protocol.Command, error) {
 	var cmd protocol.Command
-	err := e.withPool(ctx, h.Session.Worker.Pool, func(p *pool) error {
+	handle := func(p *pool) error {
 		m := p.members[h.Session.Worker]
 		if m == nil && h.Session.ID != "" && h.Session.Scope == p.config.Routing.Queue.Scope {
 			last := p.latestSession(h.Session.Worker)
@@ -187,10 +233,29 @@ func (e *runtime) Heartbeat(ctx context.Context, i Identity, h protocol.Heartbea
 		}
 		at := time.Now()
 		initial := m.Latest == nil || m.Latest.Phase != h.Phase
+		changedReason := m.Latest == nil || h.ReasonCode != m.Latest.ReasonCode
 		if err = m.Accept(h, at); err != nil {
 			return err
 		}
+		if h.Applied.Version == m.Issued.Version {
+			m.unackedSince = time.Time{}
+			if m.Issued.Intent == protocol.Run && h.Phase == protocol.Ready {
+				m.resumeUntil = time.Time{}
+			}
+		}
+		if h.Phase != protocol.Checking {
+			m.checkingSince = time.Time{}
+		} else if m.checkingSince.IsZero() {
+			m.checkingSince = at
+		}
 		m.capacity = cap
+		if metrics := metricSnapshot(h.Metrics); len(metrics) > 0 {
+			m.metrics = metrics
+			m.metricsAt = at
+		}
+		if p.events != nil && (initial || len(h.Metrics) > 0 || changedReason) {
+			p.emit(Event{Code: "heartbeat", Worker: m.ID.Worker, Phase: h.Phase, ReasonCode: h.ReasonCode, Metrics: slices.Clone(h.Metrics)})
+		}
 		if m.instance != nil && h.Phase == protocol.Ready && h.Interruption == nil && m.intent == protocol.Run {
 			for _, n := range p.snapshot.Nodes {
 				if n.Owner.NodeID == m.ID.Worker.ID && n.Phase == state.Deploying {
@@ -232,17 +297,20 @@ func (e *runtime) Heartbeat(ctx context.Context, i Identity, h protocol.Heartbea
 		} else {
 			m.idleSince = time.Time{}
 		}
-		if initial {
+		if h.Interruption != nil {
 			p.nextReview = time.Time{}
+		} else if initial {
+			p.reviewSoon()
 		}
 		cmd = m.Issued.Clone()
 		return nil
-	})
+	}
+	err := e.heartbeat(ctx, h, handle)
 	return cmd, err
 }
 
 func (e *runtime) Leave(ctx context.Context, i Identity, d protocol.Departure) error {
-	return e.withPool(ctx, d.Session.Worker.Pool, func(p *pool) error {
+	return e.withSession(ctx, d.Session.Worker.Pool, d.Session.Worker.Source, func(p *pool) error {
 		m := p.members[d.Session.Worker]
 		if m == nil || !m.matches(i, d.Session) || d.Sequence == 0 || m.Latest != nil && d.Sequence <= m.Latest.Sequence {
 			return session.ErrInvalid
@@ -250,12 +318,12 @@ func (e *runtime) Leave(ctx context.Context, i Identity, d protocol.Departure) e
 		last := p.latestSession(d.Session.Worker)
 		if last.ID == d.Session && last.InvalidatedAt.IsZero() {
 			last.DepartedAt = time.Now()
-			if err := p.commit(ctx, state.Change{Sessions: []state.Session{last}}); err != nil {
+			if err := p.recordSession(ctx, last); err != nil {
 				return err
 			}
 		}
 		delete(p.members, d.Session.Worker)
-		p.nextReview = time.Time{}
+		p.reviewSoon()
 		return nil
 	})
 }

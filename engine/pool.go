@@ -12,11 +12,15 @@ import (
 // PoolConfig 与标准队列生产者或业务表候选查询复用同一份路由。纯常驻只需路由和常驻登记，无需镜像、云客户端或部署计划。
 // 移除池之前必须解除常驻绑定并完成竞价资源处置。
 type PoolConfig struct {
-	Routing   task.Routing
-	Residents []Resident
-	Spot      *SpotConfig
-	Claims    ClaimPolicy
-	Retry     RetryPolicy
+	// StartPaused 在首次挂载时同时暂停伸缩和领取。更新已有池不改变运维状态。
+	StartPaused bool
+	// EndedNodeRetention 为零时保留完整历史。开启后至少保留一小时和恢复所需记录。
+	EndedNodeRetention time.Duration
+	Routing            task.Routing
+	Residents          []Resident
+	Spot               *SpotConfig
+	Claims             ClaimPolicy
+	Retry              RetryPolicy
 	// RetryByCode 按可公开的业务错误码选择退避计划，累计失败次数仍按任务轮次计算。
 	RetryByCode map[string]RetryPolicy
 }
@@ -27,6 +31,8 @@ type PoolConfig struct {
 // 只有已确认的业务失败消耗预算，执行权恢复不消耗次数。
 // 自行裁决重试的原生队列不能同时指定本策略。
 type RetryPolicy struct {
+	// Delays 显式给出每次重试前的间隔，默认长度决定预算。MaxAttempts 更大时沿用最后一个间隔。不能混用指数退避参数。
+	Delays         []time.Duration
 	MaxAttempts    int
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration

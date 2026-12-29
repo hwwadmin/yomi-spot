@@ -10,10 +10,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/deploy"
 	"github.com/hwwadmin/yomi-spot/protocol"
 )
 
-const metadata = "http://metadata.tencentyun.com/latest/meta-data/"
+const latest = "http://metadata.tencentyun.com/latest/"
+const metadata = latest + "meta-data/"
+
+// DeploymentID 仅解析 SDK 下发的单个部署标识，不向宿主返回原始 UserData。
+func (g *Guest) DeploymentID(ctx context.Context) (string, error) {
+	id, err := g.read(ctx, "user-data")
+	if err != nil || !deploy.ValidID(id) {
+		return "", errMetadata
+	}
+	return id, nil
+}
 
 var (
 	errMetadata    = errors.New("invalid Tencent CVM metadata")
@@ -46,7 +57,11 @@ func New(c Config) (*Guest, error) {
 func (g *Guest) read(ctx context.Context, key string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metadata+key, nil)
+	url, limit := metadata+key, int64(256)
+	if key == "user-data" {
+		url, limit = latest+key, 128
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return "", errMetadata
 	}
@@ -61,8 +76,8 @@ func (g *Guest) read(ctx context.Context, key string) (string, error) {
 	if res.StatusCode != http.StatusOK {
 		return "", errMetadata
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 257))
-	if err != nil || len(data) > 256 || ctx.Err() != nil {
+	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil || int64(len(data)) > limit || ctx.Err() != nil {
 		return "", errMetadata
 	}
 	s := strings.TrimSpace(string(data))

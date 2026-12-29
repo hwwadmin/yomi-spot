@@ -36,6 +36,10 @@ func Free(m Member) (protocol.Capacity, error) {
 	if c.Slots < 0 || len(c.Routes) == 0 {
 		return protocol.Capacity{}, errors.New("invalid capacity")
 	}
+	// 最常见的单路由授权校验无需构造两个去重表。
+	if len(c.Routes) == 1 && len(c.TypeLimits) == 0 && len(m.Occupied) == 0 && ValidRoute(c.Routes[0]) {
+		return c, nil
+	}
 	routes := make(map[protocol.Route]bool, len(c.Routes))
 	types := make(map[protocol.TaskType]bool)
 	for _, r := range c.Routes {

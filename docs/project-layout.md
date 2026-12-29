@@ -68,7 +68,7 @@ yomi-spot/
 │   └── integration/                真实 PostgreSQL 契约与并发测试
 ├── internal/
 │   ├── matching/                   路由与槽位匹配规则
-│   ├── snapshot/                   控制端与状态库共用的运行记录合并
+│   ├── receipt/                    同一次提交或查证的本地结果传递
 │   └── testkit/                    核心测试用的模拟云、时钟与故障注入
 ├── integration/                    核心联调，使用模拟实现
 ├── examples/                       以接入方视角编写的独立样例
@@ -108,7 +108,7 @@ yomi-spot/
 
 核心的[路由匹配](../internal/matching/match.go)由预留、领取与容量规划共用。PostgreSQL 的[事务边界](../postgres/pgqueue/internal/txqueue/transaction.go)和[执行记录](../postgres/pgqueue/internal/txqueue/records.go)只供 `pgqueue` 内部使用。
 
-控制端内部按[容量试算](../engine/internal/planner/capacity.go)、[会话准入](../engine/internal/session/session.go)和[资源对账](../engine/internal/reconcile/operation.go)分工。Worker 内部通过[执行控制接口](../worker/internal/lifecycle/executor.go)和[执行快照](../worker/internal/execution/snapshot.go)衔接生命周期与任务执行。接入方只使用公开包。
+控制端内部按[容量试算](../engine/internal/planner/capacity.go)、[会话准入](../engine/internal/session/session.go)和[资源对账](../engine/internal/reconcile/operation.go)分工。Worker 内部通过[执行控制接口](../worker/internal/lifecycle/executor.go)和[执行快照](../worker/internal/execution/snapshot.go)衔接生命周期与任务执行。接入方只使用公开包。 自有状态存储通过 [state.Snapshot.Apply](../state/change.go) 合并变更，复用控制端的历史清理和维护规则。
 
 **业务接入的最小边界。** 提交端和处理端共享 `task.Definition[I,O]`。`worker.Handler[I,O]` 接收上下文与业务输入，返回业务结果或错误。有内置处理器的执行端禁止重复传入 `Handlers`。宿主一次装配通信客户端与任务源交给 `Run`。`Module.Prepare` 只准备本次运行的业务资源，无权替换宿主依赖。
 
@@ -186,7 +186,7 @@ yomi-spot/
 
 - **本地联调。** 根目录 [go.work](../go.work) 关联 `.`、`./postgres` 和 `./provider/tencent/cvm`。三个 `go.mod` 均不添加本地 `replace`。数据库测试驱动由 [postgres/go.mod](../postgres/go.mod) 声明，腾讯云官方客户端与限流依赖仅由 [CVM 模块](../provider/tencent/cvm/go.mod) 引入。
 - **逐模块检查。** 发现仓库中的每个 `go.mod`，分别以其目录为工作目录，设置 `GOWORK=off` 后执行 `go mod tidy -diff`、`go test ./...` 和 `go vet ./...`。根目录的一次测试无法覆盖嵌套模块。三个模块各自提交需要的依赖校验文件。
-- **验证未发布的组合。** PostgreSQL 和 CVM 模块通过工作区引用核心接口，关闭工作区独立构建前要补齐核心版本。可用仓库外的临时 `-modfile` 映射本地核心预检。正式发布先发核心，在适配器中声明真实版本，再关闭工作区逐模块复验。
+- **验证未发布的组合。** 工作区只在本地为指定候选版本映射源码。先在仓库内准备好第三方依赖缓存，再运行 `go test -tags modulecheck -count=1 -run TestIndependentModules ./integration`。测试按三个模块边界生成临时文件代理，使用独立的空模块缓存、关闭工作区，构建候选模块全部包和五个临时外部项目。离线代理不连接校验和服务，候选包只用于测试，不将其摘要写入仓库或宿主的共享模块缓存。
 - **验证接入方视角。** 在仓库外使用干净的临时消费项目，按下表组合公开版本。分别查看 `go list -m all` 的模块列表和 `go list -deps ./...` 的包列表，核对依赖范围与编译结果。涉及多模块的联调不放在核心的测试代码中。
 
 | 消费项目 | 应选中的本仓库模块 | 重点验证 |
@@ -199,6 +199,8 @@ yomi-spot/
 | 腾讯云控制端，使用配套存储和任务源 | 核心、PostgreSQL、CVM | 校验两个适配器组合时实际选中的核心版本，覆盖注册、领取、停领和回收 |
 
 ### 发布规则
+
+当前联调候选为 `v0.1.0-rc.1`。发布前先核对三个模块的源码、标签与子模块依赖。核心标签可下载后，分别在两个子模块设置 `GOWORK=off`，运行 `go mod tidy` 写入实际发布版本的校验和，再独立测试、提交和发布两个子模块。候选标签尚不可下载时请使用上面的文件代理测试。三者发布到相同版本后，将 `YOMI_SPOT_RELEASE_VERSION` 设置为该版本并再次执行模块验证命令。此时会使用宿主的 Go 代理和校验策略，跳过本地文件代理。
 
 子模块使用相对仓库根目录的路径作为 Git 标签前缀。以下为格式示例，未发布任何版本。参见 [Go 模块版本标签规则](https://go.dev/ref/mod#vcs-version)。
 

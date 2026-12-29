@@ -27,13 +27,13 @@ import (
 
 // 单台联调的宿主传输。证书由测试 CA 绑定实例 ID，身份不取自注册消息。
 type host struct {
-	control                          engine.Engine
-	queue                            *testkit.Queue
-	scope                            provider.Scope
-	mu                               sync.Mutex
-	instance                         protocol.InstanceID
-	session                          protocol.Session
-	started, ready, allowed, drained bool
+	control                 engine.Engine
+	queue                   *testkit.Queue
+	scope                   provider.Scope
+	mu                      sync.Mutex
+	instance                protocol.InstanceID
+	session                 protocol.Session
+	ready, allowed, drained bool
 }
 
 func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -54,27 +54,24 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	err := errors.New("invalid request")
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if r.URL.Path != "/starting" && (h.instance != instance || (r.URL.Path != "/register" && h.session.ID == "")) {
+	if r.URL.Path != "/deployment" && r.URL.Path != "/register" && (h.instance != instance || h.session.ID == "") {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	switch r.URL.Path {
-	case "/starting":
+	case "/deployment":
 		var report deploy.Report
-		if dec.Decode(&report) == nil && report.Stage == deploy.Starting && report.FailureCode == "" {
+		if dec.Decode(&report) == nil && report.Instance == instance && report.Stage == deploy.Starting && report.FailureCode == "" {
 			err = h.control.ReportDeployment(ctx, actor, report)
-			if err == nil {
-				h.started = true
-				h.instance = instance
-			}
-			out = h.started
+			out = struct{}{}
 		}
 	case "/register":
 		var reg protocol.Registration
-		if dec.Decode(&reg) == nil && reg.Source == protocol.Spot && h.started {
+		if dec.Decode(&reg) == nil && reg.Source == protocol.Spot {
 			var registered protocol.Registered
 			registered, err = h.control.Register(ctx, actor, reg)
 			if err == nil {
+				h.instance = instance
 				if h.session != registered.Session {
 					h.ready, h.allowed, h.drained = false, false, false
 				}
@@ -116,6 +113,10 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = h.control.Leave(ctx, actor, d)
 			out = struct{}{}
 		}
+	}
+	if errors.Is(err, protocol.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
 	}
 	if err != nil {
 		w.WriteHeader(http.StatusConflict)
@@ -207,7 +208,7 @@ func exercise(t *testing.T, h *host, a *cvm.Adapter, candidate provider.Candidat
 			if n.Phase == state.Ended {
 				results := h.queue.Results()
 				h.mu.Lock()
-				verified := h.started && h.session.ID != "" && h.ready && h.allowed && h.drained
+				verified := n.Instance != nil && h.instance == *n.Instance && h.session.ID != "" && h.ready && h.allowed && h.drained
 				h.mu.Unlock()
 				if !verified || n.Observed != provider.Released || v.Capacity.AllocatedSpotNodes != 0 || len(results) != 1 || results[0].Outcome != task.Succeeded || string(results[0].Output) != "49" || results[0].Execution.ID.Session.Worker.Source != protocol.Spot {
 					t.Fatalf("incomplete lifecycle, phase=%s observed=%s reason=%s results=%d", n.Phase, n.Observed, n.AnomalyCode, len(results))

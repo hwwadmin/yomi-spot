@@ -3,7 +3,6 @@ package smoke
 
 import (
 	"crypto/ed25519"
-	"errors"
 
 	"github.com/hwwadmin/yomi-spot/deploy"
 	"github.com/hwwadmin/yomi-spot/protocol"
@@ -11,11 +10,10 @@ import (
 )
 
 var (
-	Pool       = protocol.Pool{Namespace: "yomi-smoke", Name: "one"}
-	Def        = task.Definition[int, int]{Type: protocol.TaskType{Name: "square", InputVersion: "1", OutputVersion: "1"}}
-	Route      = protocol.Route{Type: Def.Type, Queue: "smoke"}
-	Ref        = protocol.QueueRef{Pool: Pool, Scope: "smoke"}
-	errRelease = errors.New("invalid smoke release")
+	Pool  = protocol.Pool{Namespace: "yomi-smoke", Name: "one"}
+	Def   = task.Definition[int, int]{Type: protocol.TaskType{Name: "square", InputVersion: "1", OutputVersion: "1"}}
+	Route = protocol.Route{Type: Def.Type, Queue: "smoke"}
+	Ref   = protocol.QueueRef{Pool: Pool, Scope: "smoke"}
 )
 
 func Executable() string { return deploy.Executable() }

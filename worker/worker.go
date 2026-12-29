@@ -12,6 +12,10 @@ import (
 // Update 仅替换运行限额，失败时保留原值，不授予新的领取权限。
 type Worker interface {
 	Run(context.Context, Bindings) error
+	// Shutdown 从宿主发起，不在 Handler 或生命周期回调内调用。停止新领取，
+	// 维持续租和心跳直至在途处理、提交及清理结束。超时触发强制取消并返回
+	// ctx.Err()，此时仍须等 Run 返回才能关闭依赖。未运行时无操作。
+	Shutdown(context.Context) error
 	Update(Tuning) error
 }
 

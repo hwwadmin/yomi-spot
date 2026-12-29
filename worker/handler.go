@@ -43,8 +43,23 @@ type ExecutionContext interface {
 	Execution() Execution
 }
 
+type executionKey struct{}
+
+// ExecutionFrom 从 Handler 的上下文或标准派生上下文中获取本次执行信息。
+func ExecutionFrom(ctx context.Context) (Execution, bool) {
+	x, ok := ctx.Value(executionKey{}).(Execution)
+	return x, ok
+}
+
+// TryReport 尽力报告进度。暂不可用或未启用时返回 false，取消以 ctx.Err() 为准。
+func (x Execution) TryReport(ctx context.Context, p task.Progress) bool {
+	return x.Report != nil && ctx.Err() == nil && x.Report(ctx, p) == nil
+}
+
 // Execution 不含领取凭据、实例身份或调度策略。WorkDir 和 Report 按能力提供。
 type Execution struct {
+	WorkerID  protocol.WorkerID
+	Attempt   int // 按实际领取次数计数，非业务失败次数。
 	TaskID    string
 	DedupKey  string
 	AttemptID string

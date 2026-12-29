@@ -11,12 +11,13 @@ import (
 
 // State 只由心跳循环推进。指令失效只关闭领取，执行权由任务源单独裁决。
 type State struct {
-	ID       protocol.Session
-	Mode     protocol.ClaimMode
-	Command  protocol.Command
-	Healthy  bool
-	Check    func(context.Context) bool
-	Executor Executor
+	ID         protocol.Session
+	Mode       protocol.ClaimMode
+	Command    protocol.Command
+	Healthy    bool
+	ReasonCode string
+	Check      func(context.Context) bool
+	Executor   Executor
 }
 
 func (s *State) Apply(ctx context.Context, c protocol.Command) error {
@@ -71,5 +72,12 @@ func (s *State) Heartbeat(ctx context.Context, seq uint64, offer protocol.Offer,
 			phase = protocol.Ready
 		}
 	}
-	return protocol.Heartbeat{Session: s.ID, Sequence: seq, Offer: offer, Phase: phase, Applied: ack, Occupied: snap.Occupied, Usage: snap.Usage}
+	reason := ""
+	if phase == protocol.Checking {
+		reason = s.ReasonCode
+		if snap.ResourceBlocked {
+			reason = "resource_blocked"
+		}
+	}
+	return protocol.Heartbeat{ReasonCode: reason, Session: s.ID, Sequence: seq, Offer: offer, Phase: phase, Applied: ack, Occupied: snap.Occupied, Usage: snap.Usage}
 }

@@ -12,8 +12,34 @@ import (
 // Table 在两端共用。Routing 复用池路由，List 只声明本池的未终结工作。
 // 控制端和所有 Worker 复用查询定义与可见范围。单路由最少只投影 task_id、version。
 type Table struct {
-	Routing task.Routing
-	List    func(context.Context, protocol.QueueRef) (CandidateQuery, error) `json:"-"`
+	// UniqueCandidates 仅供单路由查询显式启用有界领取。数据库约束必须保证
+	// 每个业务任务只出现一次，投影字段始终有效。采样和预检仍校验全集。
+	// 无法证明唯一性或含多对多联表的查询请保留默认严格校验。
+	UniqueCandidates bool
+	// ParallelClaims 仅适用于单路由、唯一候选且 Load 只读取并锁定本任务输入的表。
+	// 显式开启后，独立额度领取使用可重复读和行锁，允许跳过另一事务正在领取的行。
+	// 共享额度和常驻预留仍用可串行化事务。两端使用同一映射，要求直连或会话级连接池。
+	ParallelClaims bool
+	// SingleRowFinish 仅允许 Finish 依据本次结果条件更新本任务唯一业务行，不能有跨行约束、触发器或其他读写。
+	// 显式开启后，提交用可重复读和任务行锁，默认仍为可串行化。管理事务不受影响。
+	SingleRowFinish bool
+	// RetryPriorityStep 每次确认重试时建议的降级量。零值保持原优先级，实际写回由 Finish 完成。
+	RetryPriorityStep int
+	Routing           task.Routing
+	List              func(context.Context, protocol.QueueRef) (CandidateQuery, error) `json:"-"`
+}
+
+// SingleTable 从实际连接取得范围并声明唯一任务路由。两端分别使用自己的连接。
+func SingleTable(ctx context.Context, b Binding, pool protocol.Pool, queue string, typ protocol.TaskType) (Table, error) {
+	scope, err := Scope(ctx, b)
+	if err != nil {
+		return Table{}, err
+	}
+	r := task.Routing{Queue: protocol.QueueRef{Pool: pool, Scope: scope}, Routes: []protocol.Route{{Queue: queue, Type: typ}}}
+	if _, err = routesFor(r, scope); err != nil {
+		return Table{}, err
+	}
+	return Table{Routing: r}, nil
 }
 
 // CandidateQuery 是可信业务代码提供的单条只读参数化查询，参数由 SDK 绑定。
@@ -23,6 +49,7 @@ type Table struct {
 // 按队列隔离，包含延迟、退避和已过截止时间但未终结的工作。eligible 只描述业务依赖，
 // 省略时为真，显式 NULL 拒绝。禁止自行分页、加锁、只查本机支持的类型或过滤 SDK 的占用。
 // SDK 在借入的一致事务内执行，负责时间筛选、辅助表过滤、聚合和有序分页。
+// 同一 SQL 在绑定期间须保持投影列及类型稳定，同一快照内须返回相同的候选事实。
 // 只在内存中使用，不向日志、心跳或持久配置写入查询文本及参数。
 type CandidateQuery struct {
 	SQL  string `json:"-"`
@@ -46,7 +73,7 @@ type Row struct {
 	Deadline time.Time
 }
 
-// Mapping 在同一处声明类型、输入加载和结果写入。控制端仅使用 Definition 和 Finish。
+// Mapping 在同一处声明类型、输入加载和结果写入。控制端仅使用 Definition 和可选的过期 Finish。
 // 执行端通过 tableworker.Bind 同时绑定 Mapping 和相同输入输出类型的业务处理器。
 // Load 锁定并复核原行。两个回调只借用本次短事务，不提交或保留句柄，不产生外部副作用。
 // error 表示本次事务须回滚，不转成永久拒绝。回滚后可重入，已有提交决定时不重复写入。
@@ -66,23 +93,32 @@ const (
 	InvalidRow LoadStatus = "invalid_row" // 永久无效，同事务以 InvalidInput 调用 Finish。
 )
 
+// ExecutionInfo 是数据库确认本次决定时的事实副本。时间取自任务库，DecidedAt 不代表事务已经提交。
+type ExecutionInfo struct {
+	Worker               protocol.WorkerID
+	Attempt              int // 本轮实际执行序号，从 1 开始。
+	StartedAt, DecidedAt time.Time
+}
+
 // TableResult 的 Outcome 是业务表应采用的决定，HandlerOutcome 仅在取得处理结果时有值。
 // 未持有执行权时的坏行或过期工作以 Failed 和 Cause 复用 Finish，AttemptID 为空。
 // 对已有尝试始终核验原执行权。只有 Succeeded 携带有效 Output。
 // FailureCount 含本次拟确认的业务失败，只有 Retryable 才提供 RetryAt。
 type TableResult[O any] struct {
 	AttemptID      string
+	Execution      *ExecutionInfo // 未领取即终结时为空，不包含令牌或连接信息。
 	HandlerOutcome task.Outcome
 	Outcome        task.Outcome
 	Cause          task.FailureCause
 	FailureCount   int
 	RetryAt        time.Time
+	NextPriority   int // 仅 Retryable 有效，同一事务写回业务表的 priority 列。
 	Output         O
 	ReasonCode     string
 }
 
 // WriteResult 只接受确定的业务决定。未知值、空值和临时冲突回滚。
-// 仅 Written 接受 TableResult。其他明确结果不写旧输出，不消耗失败次数。
+// 仅 Written 保留 Finish 内的事务写入。其他明确结果回滚到回调前的保存点，不消耗失败次数。
 // 持有执行权时 Written 对应 Applied，其余对应 Lost。无执行权时按队列、任务及原版本查证。
 type WriteResult string
 
@@ -93,26 +129,8 @@ const (
 	RowCanceled WriteResult = "canceled"     // 领域已取消，阻止再领。
 )
 
-// BindFinalizerFunc 只提取映射的类型和 Finish，不要求控制进程装配 Load 或处理器。
-//
-// Deprecated: 新接入直接调用 BindFinalizer。
-type BindFinalizerFunc[I, O any] func(Mapping[I, O]) (Finalizer, error)
-
 // Finalizer 是 SDK 生成的控制端过期写入绑定。控制端没有业务输出，也不运行处理器。
 type Finalizer struct {
 	typ    protocol.TaskType
 	expire func(ctx context.Context, tx *sql.Tx, row Row, failureCount int) (WriteResult, error)
 }
-
-// OpenTableSchedulerFunc 有截止时间时要求覆盖全部路由类型的 Finish，拒绝缺失、重复和空绑定。
-// 提供授权、重试安排、采样、占用、恢复和维护。即使无 Worker 也可在同库事务内
-// 终结过期工作。采样始终只读。仅在确实覆盖全部未终结类型时提供 Compatibility。
-//
-// Deprecated: 新接入直接调用 OpenTableScheduler。
-type OpenTableSchedulerFunc func(context.Context, Binding, Table, ...Finalizer) (task.Scheduler, error)
-
-// ActiveAttemptFunc 供需要展示处理中状态的项目只读查询。只返回有效尝试的非鉴权 ID。
-// 无持有者不等于已完成，终态以业务表为准。查询失败不能视为空闲。
-//
-// Deprecated: 新接入直接调用 ActiveAttempt。
-type ActiveAttemptFunc func(context.Context, Binding, task.Reference) (attemptID string, active bool, err error)

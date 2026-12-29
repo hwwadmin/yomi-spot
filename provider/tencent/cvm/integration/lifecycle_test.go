@@ -1,16 +1,15 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"math/big"
@@ -132,29 +131,36 @@ func TestOfflineSingleSpot(t *testing.T) {
 	scope := provider.Scope{Provider: cvm.Name, Account: "12345", Region: "ap-shanghai"}
 	h := newHost(scope)
 	node.Controller = startHost(t, server, h)
-	config, err := json.Marshal(node)
-	must(t, err)
 	exe, err := os.Executable()
 	must(t, err)
 	data, err := os.ReadFile(exe)
 	must(t, err)
 	const id = "square-v1"
 	d := deploy.Deployment{Artifact: deploy.Artifact{
-		Build:     protocol.Build{DeploymentID: id, Version: "1", SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), OS: runtime.GOOS, Arch: runtime.GOARCH},
-		ObjectKey: "worker-bin", SizeBytes: int64(len(data)), Versions: protocol.Versions{Min: 1, Max: 1}, Types: []protocol.TaskType{smoke.Def.Type},
+		Build:     protocol.Build{DeploymentID: id, Version: "1", OS: runtime.GOOS, Arch: runtime.GOARCH},
+		ObjectKey: "worker-bin", Versions: protocol.Versions{Min: 1, Max: 1}, Types: []protocol.TaskType{smoke.Def.Type},
 	}}
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	must(t, err)
-	raw, err := json.Marshal(d)
+	node.PublicKey = pub
+	config, err := json.Marshal(node)
+	must(t, err)
+	d, err = deploy.Publish(t.Context(), d, bytes.NewReader(data), key, func(ctx context.Context, name string, r io.Reader) error {
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(src, name), body, 0600)
+	})
+	must(t, err)
+	sig, err := os.ReadFile(filepath.Join(src, id+".sig"))
 	must(t, err)
 	write := func(name string, b []byte) { must(t, os.WriteFile(filepath.Join(src, name), b, 0600)) }
-	write(id+".json", raw)
 	write(id+".sig", ed25519.Sign(key, []byte("wrong manifest")))
-	write("worker-bin", data)
 	if smoke.Install(src, dest, id, pub) == nil {
 		t.Fatal("accepted forged release")
 	}
-	write(id+".sig", ed25519.Sign(key, raw))
+	write(id+".sig", sig)
 	data[0] ^= 1
 	write("worker-bin", data)
 	if smoke.Install(src, dest, id, pub) == nil {
@@ -176,15 +182,31 @@ func TestOfflineSingleSpot(t *testing.T) {
 		case <-ctx.Done():
 			return
 		case release := <-cloud.created:
-			if err := smoke.Install(src, dest, release, pub); err != nil {
-				t.Errorf("install: %v", err)
+			root, err := os.OpenRoot(src)
+			if err != nil {
+				t.Error(err)
 				return
 			}
-		}
-		cmd := exec.CommandContext(ctx, filepath.Join(dest, smoke.Executable()), "-test.run=^TestSmokeWorkerChild$", "-test.count=1")
-		cmd.Env = []string{"YOMI_TEST_CHILD=" + string(config)}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Errorf("worker: %v %s", err, out)
+			defer root.Close()
+			err = deploy.Bootstrap(ctx, deploy.BootstrapConfig{
+				InstallConfig: deploy.InstallConfig{DeploymentID: release, PublicKey: pub, Versions: d.Artifact.Versions, Routes: []protocol.Route{smoke.Route}},
+				Dest:          dest,
+				Open: func(ctx context.Context, key string) (io.ReadCloser, error) {
+					return root.Open(filepath.FromSlash(key))
+				},
+				Start: func(ctx context.Context, exe string) error {
+					cmd := exec.CommandContext(ctx, exe, "-test.run=^TestSmokeWorkerChild$", "-test.count=1")
+					cmd.Env = []string{"YOMI_TEST_CHILD=" + string(config)}
+					out, err := cmd.CombinedOutput()
+					if err != nil {
+						t.Errorf("worker: %v %s", err, out)
+					}
+					return err
+				},
+			})
+			if err != nil {
+				t.Errorf("bootstrap: %v", err)
+			}
 		}
 	}()
 	exercise(t, h, adapter, candidate, d, false)
@@ -228,6 +250,8 @@ func (metadata) Do(r *http.Request) (*http.Response, error) {
 	status := http.StatusOK
 	var body string
 	switch strings.TrimPrefix(r.URL.Path, "/latest/meta-data/") {
+	case "/latest/user-data":
+		body = "square-v1"
 	case "instance-id":
 		body = instance
 	case "placement/region":

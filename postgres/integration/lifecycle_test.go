@@ -69,6 +69,7 @@ func (f *fixture) until(e engine.Engine, condition string, ok func(engine.PoolVi
 // 仅丢弃真实 COMMIT 后的响应，直到测试放行才用原尝试查证。
 type dropReply struct {
 	pgqueue.TableSource
+	events  chan worker.Event
 	allow   chan struct{}
 	waiting atomic.Bool
 	before  atomic.Bool
@@ -122,6 +123,8 @@ func (f *fixture) launch(e engine.Engine, instance *protocol.InstanceID, h worke
 	}
 	if drop != nil {
 		drop.TableSource = src
+		drop.events = make(chan worker.Event, 64)
+		b.Events = drop.events
 		b.Tasks = drop
 		if bound, ok := src.(worker.BoundSource); ok {
 			b.Tasks = boundDrop{drop, bound.Handlers()}
@@ -227,6 +230,19 @@ func TestMixedLifecycle(t *testing.T) {
 		if cloud.Terminates.Load() > 1 {
 			t.Fatal("early release")
 		}
+		unknown := false
+		for len(drop.events) > 0 {
+			ev := <-drop.events
+			if ev.Code == "committed" {
+				t.Fatal("commit reported before verification", ev)
+			}
+			if ev.Code == "commit_unknown" {
+				unknown = true
+			}
+		}
+		if !unknown {
+			t.Fatal("missing unknown decision")
+		}
 		unblock()
 		f.until(e, "T4 completed and nodes released", func(v engine.PoolView) bool {
 			if v.Capacity.AllocatedSpotNodes != 0 || v.Capacity.ResidentReady != 1 || started[4].Load() != 1 {
@@ -236,6 +252,19 @@ func TestMixedLifecycle(t *testing.T) {
 			check(t, err)
 			return len(pending) == 0
 		})
+		committed := 0
+		for len(drop.events) > 0 {
+			ev := <-drop.events
+			if ev.Code == "committed" {
+				committed++
+				if ev.AttemptID != drop.after.Load().AttemptID || ev.Outcome != task.Succeeded {
+					t.Fatal(ev)
+				}
+			}
+		}
+		if committed != 1 {
+			t.Fatal("expected exactly one verified event", committed)
+		}
 		if cloud.Creates.Load() != 2 || cloud.Terminates.Load() != 2 {
 			t.Fatal("unexpected operations")
 		}

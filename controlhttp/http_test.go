@@ -73,3 +73,25 @@ func TestHTTPSClient(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func (control) Register(_ context.Context, _ engine.Identity, r protocol.Registration) (protocol.Registered, error) {
+	if r.BootID == "waiting" {
+		return protocol.Registered{}, protocol.ErrUnavailable
+	}
+	return protocol.Registered{}, errors.New("unverified worker")
+}
+
+func TestHTTPSRegistrationDistinguishesRetryFromRejection(t *testing.T) {
+	server := httptest.NewTLSServer(Handler(control{}, func(r *http.Request) (protocol.Identity, error) { return protocol.Identity{Principal: "verified"}, nil }))
+	defer server.Close()
+	client, err := NewClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for boot, want := range map[string]error{"waiting": protocol.ErrUnavailable, "foreign": errControl} {
+		_, err = client.Register(t.Context(), protocol.Registration{BootID: boot})
+		if !errors.Is(err, want) {
+			t.Fatal(boot, err)
+		}
+	}
+}

@@ -54,6 +54,8 @@ func (p *pool) retire(ctx context.Context, n state.Node, m *member, budget *int)
 		limits := p.config.Spot.Scaling.Limits
 		target := p.config.Spot.Deployment.Artifact.Build.DeploymentID
 		switch {
+		case m.intent == protocol.Run && (m.timeoutReason == "command_timeout" || m.timeoutReason == "health_timeout"):
+			n.AnomalyCode = m.timeoutReason
 		case limits.MaxLifetime > 0 && !time.Now().Before(n.ReservedAt.Add(limits.MaxLifetime-limits.ReplacementLead)):
 			n.AnomalyCode = "lifetime_drain"
 		case m.intent == protocol.Run && !m.draining && m.Latest.Phase == protocol.Ready && target != "" && p.deploymentID(n) != "" && p.deploymentID(n) != target && n.ReservedSlots <= *budget:

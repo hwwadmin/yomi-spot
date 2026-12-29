@@ -91,6 +91,12 @@ func setup(t *testing.T, mapped bool) *fixture {
 	f.table = pgqueue.Table{Routing: f.routing, List: func(context.Context, protocol.QueueRef) (pgqueue.CandidateQuery, error) {
 		return pgqueue.CandidateQuery{SQL: "SELECT id AS task_id,version::text FROM " + f.name + " WHERE done=$1", Args: []any{false}}, nil
 	}}
+	f.bindOrders()
+	f.scheduler()
+	return f
+}
+
+func (f *fixture) bindOrders() {
 	f.mapping = pgqueue.Mapping[int, int]{Definition: def, Load: func(ctx context.Context, tx *sql.Tx, r pgqueue.Row) (int, pgqueue.LoadStatus, error) {
 		var n int
 		err := tx.QueryRowContext(ctx, "SELECT n FROM "+f.name+" WHERE id=$1 AND version=$2 AND NOT done FOR UPDATE", r.TaskID, r.Version).Scan(&n)
@@ -111,8 +117,6 @@ func setup(t *testing.T, mapped bool) *fixture {
 		}
 		return pgqueue.Written, nil
 	}}
-	f.scheduler()
-	return f
 }
 
 func (f *fixture) scheduler() {

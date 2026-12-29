@@ -52,6 +52,7 @@ func (c Cloud) Reconcile(ctx context.Context, r Pending) (state.Change, error) {
 	case provider.Released:
 		n.Phase, n.EndedAt = state.Ended, inv.ObservedAt
 		op.Status, op.CompletedAt = provider.Confirmed, inv.ObservedAt
+		op.RetryAt = time.Time{}
 	case provider.Provisioning, provider.Running, provider.Stopped, provider.Terminating:
 		if op.Kind == state.Create {
 			if n.Phase == state.Creating || n.Phase == state.Reserved {

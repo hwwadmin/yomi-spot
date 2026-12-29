@@ -2,7 +2,6 @@ package pgqueue
 
 import (
 	"context"
-
 	"slices"
 
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue/internal/txqueue"
@@ -10,8 +9,8 @@ import (
 	"github.com/hwwadmin/yomi-spot/task"
 )
 
-func (v view) usage() task.UsageBySession {
-	used := task.UsageBySession{}
+func (v view) usage(capacity int) task.UsageBySession {
+	used := make(task.UsageBySession, max(len(v.active), capacity))
 	for _, a := range v.active {
 		s, r := a.Execution.ID.Session, a.Execution.Route
 		rows := used[s]
@@ -27,9 +26,22 @@ func (v view) usage() task.UsageBySession {
 }
 
 func (v view) facts(t *txqueue.Tx, next task.Allocation) task.DispatchFacts {
-	f := task.DispatchFacts{At: t.At, Version: t.Version, Complete: true, Allocation: t.Allocation, Occupied: v.usage(), Reservations: t.Reservations}
+	f := task.DispatchFacts{At: t.At, Version: t.Version, Complete: true, Allocation: t.Allocation, Occupied: v.usage(len(next.Grants) + len(next.Finishing)), Reservations: t.Reservations}
 	f.Ready = v.ranges
-	for _, a := range []task.Allocation{t.Allocation, next} {
+	type key struct {
+		session protocol.Session
+		route   protocol.Route
+	}
+	prior := make(map[key]uint64, len(t.Progress))
+	for _, p := range t.Progress {
+		prior[key{p.Session, p.Route}] = p.Sequence
+	}
+	seen := make(map[key]bool, len(t.Progress))
+	allocations := []task.Allocation{t.Allocation}
+	if next.ID != t.Allocation.ID {
+		allocations = append(allocations, next)
+	}
+	for _, a := range allocations {
 		for _, s := range a.Finishing {
 			if f.Occupied[s] == nil {
 				f.Occupied[s] = []protocol.RouteUsage{}
@@ -43,14 +55,12 @@ func (v view) facts(t *txqueue.Tx, next task.Allocation) task.DispatchFacts {
 				continue
 			}
 			for _, r := range g.Allowance.Capacity.Routes {
-				match := func(p task.ResidentProgress) bool { return p.Session == g.Session && p.Route == r }
-				if slices.ContainsFunc(f.Progress, match) {
+				k := key{g.Session, r}
+				if seen[k] {
 					continue
 				}
-				p := task.ResidentProgress{Session: g.Session, Route: r}
-				if i := slices.IndexFunc(t.Progress, match); i >= 0 {
-					p = t.Progress[i]
-				}
+				seen[k] = true
+				p := task.ResidentProgress{Session: g.Session, Route: r, Sequence: prior[k]}
 				f.Progress = append(f.Progress, p)
 			}
 		}
@@ -69,7 +79,7 @@ func (q *queue) Sample(ctx context.Context, r task.SampleRequest) (d task.Demand
 			v.group(a.Execution.Route).InFlight++
 		}
 		d.Groups = v.groups
-		used := v.usage()
+		used := v.usage(0)
 		for _, set := range [][]protocol.Session{r.Members, r.Finishing} {
 			for _, s := range set {
 				if sessionRef(s) != t.Ref {
@@ -98,7 +108,7 @@ func (q *queue) ApplyAdmission(ctx context.Context, r task.AdmissionRequest) (re
 		return receipt, errInvalid
 	}
 	_, err = q.run(ctx, a.Queue, true, func(ctx context.Context, t *txqueue.Tx) error {
-		v, err := q.read(ctx, t, reviewRows)
+		v, err := q.read(ctx, t, reviewRows, a)
 		if err != nil {
 			return err
 		}
@@ -109,6 +119,12 @@ func (q *queue) ApplyAdmission(ctx context.Context, r task.AdmissionRequest) (re
 		}
 		if plan.Version != t.Version || plan.Install != (t.Allocation.ID != a.ID) {
 			return txqueue.ErrStale
+		}
+		allow := q.db.Parallel && plan.Independent && len(plan.Reservations) == 0
+		if q.table != nil && (plan.Install || !allow) {
+			if err := t.ReplaceLanes(ctx, a, allow, v.active); err != nil {
+				return err
+			}
 		}
 		if plan.Install {
 			t.Allocation = a

@@ -73,8 +73,9 @@ func TestArtifactWorker(t *testing.T) {
 	src, err := tableworker.Open(ctx, f.b2, f.table, binding)
 	check(t, err)
 	done := make(chan error, 1)
+	w := worker.New()
 	go func() {
-		done <- worker.New().Run(ctx, worker.Bindings{Config: worker.Config{Pool: pool, WorkRoot: work, Source: protocol.Resident, ResidentID: "r", Timing: worker.Timing{HeartbeatInterval: 40 * time.Millisecond, RenewBefore: time.Second}}, Tasks: src, Control: testkit.Local{Control: e, Identity: engine.Identity{Principal: "local"}}})
+		done <- w.Run(ctx, worker.Bindings{Config: worker.Config{Pool: pool, WorkRoot: work, Source: protocol.Resident, ResidentID: "r", Timing: worker.Timing{HeartbeatInterval: 40 * time.Millisecond, RenewBefore: time.Second}}, Tasks: src, Control: testkit.Local{Control: e, Identity: engine.Identity{Principal: "local"}}})
 	}()
 	defer func() {
 		cancel()
@@ -88,17 +89,16 @@ func TestArtifactWorker(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	change := func(cancel bool) {
-		tx, err := f.b.DB.BeginTx(ctx, nil)
-		check(t, err)
-		defer tx.Rollback()
-		if cancel {
-			check(t, mgr.CancelTx(ctx, tx, ref.TaskID, 1))
-		} else {
-			check(t, mgr.RetryTx(ctx, tx, ref.TaskID, 1))
+		update := func(ctx context.Context, tx *sql.Tx) (sql.Result, error) {
+			return tx.ExecContext(ctx, "UPDATE "+f.name+" SET version=version+1,done=$1 WHERE id=$2 AND done<>$1", cancel, ref.TaskID)
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE "+f.name+" SET version=version+1,done=$1 WHERE id=$2", cancel, ref.TaskID)
+		var err error
+		if cancel {
+			_, err = mgr.Cancel(ctx, ref.TaskID, 1, update)
+		} else {
+			_, err = mgr.Retry(ctx, ref.TaskID, 1, update)
+		}
 		check(t, err)
-		check(t, tx.Commit())
 	}
 	wait := func(want task.Outcome) pgqueue.TableStatus {
 		for {
@@ -133,8 +133,10 @@ func TestArtifactWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// 心跳也会创建短暂的读写探测目录。等骨架注销并完成清理后检查整个工作根。
+	check(t, w.Shutdown(ctx))
 	entries, err := os.ReadDir(work)
 	if err != nil || len(entries) > 0 {
-		t.Fatal("work directory leaked", err)
+		t.Fatal("work directory leaked", entries, err)
 	}
 }

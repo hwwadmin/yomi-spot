@@ -8,26 +8,23 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/hwwadmin/yomi-spot/examples/artifacts/contract"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/task"
 	"github.com/hwwadmin/yomi-spot/worker"
 )
 
-type Result struct {
-	Directory string
-	Rows      int
-}
+type Result = contract.Result
 
-var Export = task.Definition[int, Result]{Type: protocol.TaskType{Name: "export", InputVersion: "1", OutputVersion: "1"}}
+var Export = contract.Export
 
 // Handler 生成数据和汇总两个文件。需开启 NeedsWorkDir，WorkRoot 与发布目录位于同一文件系统。
 func Handler(outputRoot string) worker.Handler[int, Result] {
 	return func(ctx context.Context, count int) (Result, error) {
-		exec, ok := ctx.(worker.ExecutionContext)
+		x, ok := worker.ExecutionFrom(ctx)
 		if !ok || count <= 0 || outputRoot == "" {
 			return Result{}, errors.New("invalid export")
 		}
-		x := exec.Execution()
 		if x.WorkDir == "" {
 			return Result{}, errors.New("work directory required")
 		}
@@ -47,13 +44,8 @@ func Handler(outputRoot string) worker.Handler[int, Result] {
 			if _, err := fmt.Fprintf(file, "%d,%d\n", i, i*i); err != nil {
 				return Result{}, err
 			}
-			if x.Report != nil && ((i+1)%1000 == 0 || i+1 == count) {
-				if err := x.Report(ctx, task.Progress{Completed: int64(i + 1), Total: int64(count), Unit: "rows"}); err != nil {
-					if ctx.Err() != nil {
-						return Result{}, ctx.Err()
-					}
-					// 进度是可选观察信息，临时上报失败不影响最终提交。
-				}
+			if (i+1)%1000 == 0 || i+1 == count {
+				x.TryReport(ctx, task.Progress{Stage: "export", Completed: int64(i + 1), Total: int64(count), Unit: "rows"})
 			}
 		}
 		if err := file.Close(); err != nil {

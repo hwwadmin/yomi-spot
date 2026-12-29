@@ -35,25 +35,37 @@ type Reader interface {
 	Read(context.Context, protocol.Pool) (Snapshot, error)
 }
 
+// Pause 仅记录管理员已请求的池级停领和暂停伸缩状态。
+type Pause struct {
+	Scaling bool
+	Claims  bool
+}
+
 // Snapshot 包含恢复调度所需的事实，不能据此重建宿主配置。
 type Snapshot struct {
-	QueueScope       protocol.QueueScope // 最近一次核实并启用的实际队列归属。
-	QueueOperationID string              // 最近一次绑定或切换对应的非敏感操作标识，供响应丢失后核对。
-	Pool             protocol.Pool
-	Revision         uint64
-	Scaling          ScalingHistory
-	Nodes            []Node
-	Sessions         []Session
-	Operations       []Operation
-	Notifications    []Notification
-	Purchases        []Purchase
-	LastReasonCode   string
+	ResidentMaintenance map[string]bool // 按池内常驻身份保存，仅记录维护中的成员。
+	Pause               Pause
+	QueueScope          protocol.QueueScope // 最近一次核实并启用的实际队列归属。
+	QueueOperationID    string              // 最近一次绑定或切换对应的非敏感操作标识，供响应丢失后核对。
+	Pool                protocol.Pool
+	Revision            uint64
+	Scaling             ScalingHistory
+	Nodes               []Node
+	Sessions            []Session
+	Operations          []Operation
+	Notifications       []Notification
+	Purchases           []Purchase
+	LastReasonCode      string
 }
 
 // Change 提交时须在同一事务核对租约、池归属与预期版本。
 // 按各自身份更新所列记录，未列的保持不变。采购和事件按唯一标识追加。
 // 创建占位与操作登记、节点终结与恢复通知分别同批提交。
 type Change struct {
+	ResidentMaintenance map[string]bool // 增量。true 停领，false 解除，未列出则保持。
+	// PruneEndedBefore 非零时按同一修订号清理已结束节点和不再需要的关联记录。
+	PruneEndedBefore time.Time
+	Pause            *Pause
 	QueueChange      *QueueChange // nil 保持原范围，首次绑定或受控切换时显式提供。
 	Lease            Lease
 	ExpectedRevision uint64

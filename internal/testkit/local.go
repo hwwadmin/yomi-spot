@@ -3,13 +3,13 @@ package testkit
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/engine"
-	"github.com/hwwadmin/yomi-spot/internal/snapshot"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/provider"
 	"github.com/hwwadmin/yomi-spot/state"
@@ -80,6 +80,7 @@ func (s *Store) Read(_ context.Context, p protocol.Pool) (state.Snapshot, error)
 		return state.Snapshot{}, errRejected
 	}
 	copy := s.snap
+	copy.ResidentMaintenance = maps.Clone(s.snap.ResidentMaintenance)
 	copy.Nodes = slices.Clone(s.snap.Nodes)
 	copy.Sessions = slices.Clone(s.snap.Sessions)
 	copy.Operations = slices.Clone(s.snap.Operations)
@@ -101,7 +102,7 @@ func (s *Store) Commit(_ context.Context, c state.Change) (uint64, error) {
 	}
 	s.Writes.Add(1)
 	s.snap.Revision++
-	snapshot.Apply(&s.snap, c)
+	s.snap.Apply(c)
 	return s.snap.Revision, nil
 }
 

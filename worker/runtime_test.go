@@ -125,10 +125,24 @@ func TestInterruptionStopsAndReturns(t *testing.T) {
 			<-ctx.Done()
 			return 0, ctx.Err()
 		})
-		err := New().Run(ctx, Bindings{Control: c, Tasks: s, Guest: s, Config: Config{Source: protocol.Spot, Pool: protocol.Pool{Namespace: "test", Name: "pool"},
+		events := make(chan Event, 8)
+		err := New().Run(ctx, Bindings{Events: events, Control: c, Tasks: s, Guest: s, Config: Config{Source: protocol.Spot, Pool: protocol.Pool{Namespace: "test", Name: "pool"},
 			Timing: Timing{HeartbeatInterval: 10 * time.Millisecond, InterruptionInterval: 30 * time.Millisecond}}, Handlers: []Binding{b}})
 		if !errors.Is(err, ErrInterrupted) || !s.released || s.result.Outcome != "" || !c.left || c.messages[len(c.messages)-1].Interruption == nil {
 			t.Fatal(err, s)
+		}
+		close(events)
+		var released bool
+		for ev := range events {
+			if ev.Code == "committed" {
+				t.Fatal(ev)
+			}
+			if ev.Code == "released" {
+				released = true
+			}
+		}
+		if !released {
+			t.Fatal("missing release event")
 		}
 	})
 }

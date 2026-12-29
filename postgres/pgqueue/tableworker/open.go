@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue"
+	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/task"
 	"github.com/hwwadmin/yomi-spot/worker"
 )
@@ -33,7 +34,7 @@ func Bind[I, O any](m pgqueue.Mapping[I, O], h worker.Handler[I, O]) (Binding, e
 		return data, status, nil
 	}
 	b.mapping.Finish = func(ctx context.Context, tx *sql.Tx, r pgqueue.Row, result pgqueue.TableResult[[]byte]) (pgqueue.WriteResult, error) {
-		typed := pgqueue.TableResult[O]{AttemptID: result.AttemptID, HandlerOutcome: result.HandlerOutcome, Outcome: result.Outcome, Cause: result.Cause, FailureCount: result.FailureCount, RetryAt: result.RetryAt, ReasonCode: result.ReasonCode}
+		typed := pgqueue.TableResult[O]{AttemptID: result.AttemptID, Execution: result.Execution, HandlerOutcome: result.HandlerOutcome, Outcome: result.Outcome, Cause: result.Cause, FailureCount: result.FailureCount, RetryAt: result.RetryAt, NextPriority: result.NextPriority, ReasonCode: result.ReasonCode}
 		if result.Outcome == task.Succeeded {
 			out, err := task.Decode(m.Definition.Output, result.Output)
 			if err != nil {
@@ -70,11 +71,31 @@ func Open(ctx context.Context, db pgqueue.Binding, table pgqueue.Table, first Bi
 	return &source{src, handlers}, nil
 }
 
-// OpenSingle 绑定一种任务和处理器。需要设置处理时限、工作目录或错误分类时用 Bind 和 Open。
-func OpenSingle[I, O any](ctx context.Context, db pgqueue.Binding, table pgqueue.Table, m pgqueue.Mapping[I, O], h worker.Handler[I, O]) (Source, error) {
+// OpenSingle 绑定一种任务和处理器。可选传入一份执行配置，省略时使用骨架默认值。
+func OpenSingle[I, O any](ctx context.Context, db pgqueue.Binding, table pgqueue.Table, m pgqueue.Mapping[I, O], h worker.Handler[I, O], opts ...Options) (Source, error) {
 	binding, err := Bind(m, h)
 	if err != nil {
 		return nil, err
 	}
+	if len(opts) > 1 {
+		return nil, errBinding
+	}
+	if len(opts) == 1 {
+		binding.Options = opts[0]
+	}
 	return Open(ctx, db, table, binding)
+}
+
+// BindWorker 同时安装任务源和处理器，从表绑定继承池。保留宿主控制通道和运行参数。
+func BindWorker[I, O any](ctx context.Context, b worker.Bindings, db pgqueue.Binding, table pgqueue.Table, m pgqueue.Mapping[I, O], h worker.Handler[I, O], opts ...Options) (worker.Bindings, error) {
+	pool := table.Routing.Queue.Pool
+	if b.Tasks != nil || len(b.Handlers) != 0 || b.Control == nil || b.Config.Pool != (protocol.Pool{}) && b.Config.Pool != pool {
+		return worker.Bindings{}, errBinding
+	}
+	src, err := OpenSingle(ctx, db, table, m, h, opts...)
+	if err != nil {
+		return worker.Bindings{}, err
+	}
+	b.Config.Pool, b.Tasks = pool, src
+	return b, nil
 }

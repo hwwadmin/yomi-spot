@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"math/rand/v2"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/protocol"
@@ -20,14 +23,26 @@ var (
 )
 
 type DB struct {
-	Conn         *sql.DB
-	Schema, Kind string
-	Scope        protocol.QueueScope
-	Timeout      time.Duration
+	pinned          *sql.Conn
+	SingleRowFinish bool
+	Conn            *sql.DB
+	Schema, Kind    string
+	Scope           protocol.QueueScope
+	Timeout         time.Duration
+	Parallel        bool
 }
 
 type Tx struct {
+	Loading bool
 	*sql.Tx
+	writing      bool
+	Parallel     bool
+	held         []Attempt
+	lookup       []byte
+	invalid      bool
+	pending      *Job
+	started      *Attempt
+	locked       *lockedExecution
 	Schema, Key  string
 	Ref          protocol.QueueRef
 	At           time.Time
@@ -62,6 +77,12 @@ func (db DB) Bind(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, write bo
 	if q.Scope != db.Scope || q.Pool.Name == "" || q.Pool.Namespace == "" {
 		return nil, ErrScope
 	}
+	if write && db.Kind == "table" && !db.Parallel {
+		// 排队中的控制写入优先于新的并行领取，避免持续共享锁饿死撤权和维护。
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1,hashtext($2))", controlKey, Key(q)); err != nil {
+			return nil, err
+		}
+	}
 	var scope protocol.QueueScope
 	if err := tx.QueryRowContext(ctx, "SELECT scope FROM "+db.Schema+".queue_identity").Scan(&scope); err != nil {
 		return nil, err
@@ -69,7 +90,7 @@ func (db DB) Bind(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, write bo
 	if scope != q.Scope {
 		return nil, ErrScope
 	}
-	t := &Tx{Tx: tx, Schema: db.Schema, Ref: q, Key: Key(q.Pool)}
+	t := &Tx{Tx: tx, Schema: db.Schema, Ref: q, Key: Key(q.Pool), writing: write}
 	control := db.Schema + ".control"
 	query := "SELECT kind,revision,allocation,reservations,progress FROM " + control + " WHERE pool=$1"
 	if write {
@@ -103,6 +124,11 @@ func (db DB) Bind(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, write bo
 	}
 	t.Allocation.Queue = q
 	t.Version = strconv.FormatInt(version, 10)
+	if write && db.Kind == "table" {
+		if _, err = t.ExecContext(ctx, "SELECT revision FROM "+db.Schema+".claim_lanes WHERE pool=$1 FOR SHARE", t.Key); err != nil {
+			return nil, err
+		}
+	}
 	t.At, err = t.Now(ctx)
 	return t, err
 }
@@ -115,43 +141,385 @@ func Retryable(err error) bool {
 	return errors.As(err, &state) && (state.SQLState() == "40001" || state.SQLState() == "40P01")
 }
 
-func (db DB) Run(ctx context.Context, q protocol.QueueRef, write bool, fn func(context.Context, *Tx) error) (Status, error) {
+// 同一进程按数据库生成的队列范围和池排队。多个连接池借同一队列时共享排队次序，
+// 不共享连接、鉴权和任何任务数据。
+// 跨进程及外部 Tx 仍由数据库控制行和事务隔离裁决。最后一个请求负责移除条目。
+type writerKey struct {
+	queue  protocol.QueueRef
+	claim  bool
+	submit bool
+}
+type writerGate struct {
+	token  chan struct{}
+	users  int
+	shared int
+	idle   chan struct{}
+}
+
+var writers = struct {
+	sync.Mutex
+	byPool map[writerKey]*writerGate
+}{byPool: make(map[writerKey]*writerGate)}
+
+func (key writerKey) acquire(ctx context.Context) (func(), error) {
+	return key.enter(ctx, false)
+}
+
+// 领取与授权独占，执行操作可并行。排队先于 BeginTx，避免锁等待后重做过期快照。
+func (key writerKey) enter(ctx context.Context, shared bool) (func(), error) {
+	writers.Lock()
+	g := writers.byPool[key]
+	if g == nil {
+		g = &writerGate{token: make(chan struct{}, 1)}
+		writers.byPool[key] = g
+	}
+	g.users++
+	writers.Unlock()
+	drop := func() {
+		writers.Lock()
+		g.users--
+		if g.users == 0 {
+			delete(writers.byPool, key)
+		}
+		writers.Unlock()
+	}
+	select {
+	case g.token <- struct{}{}:
+		writers.Lock()
+		if shared {
+			if g.shared == 0 {
+				g.idle = make(chan struct{})
+			}
+			g.shared++
+			writers.Unlock()
+			<-g.token
+			return func() {
+				writers.Lock()
+				g.shared--
+				if g.shared == 0 {
+					close(g.idle)
+					g.idle = nil
+				}
+				writers.Unlock()
+				drop()
+			}, nil
+		}
+		idle := g.idle
+		writers.Unlock()
+		if idle != nil {
+			select {
+			case <-idle:
+			case <-ctx.Done():
+				<-g.token
+				drop()
+				return nil, ctx.Err()
+			}
+		}
+		return func() { <-g.token; drop() }, nil
+	case <-ctx.Done():
+		drop()
+		return nil, ctx.Err()
+	}
+}
+
+// RunClaim 在取连接前限制并发。共享额度按池串行，独立额度按会话锁定，续租不参与。
+func (db DB) RunClaim(ctx context.Context, q protocol.QueueRef, r task.ClaimRequest, cache *atomic.Pointer[task.Allocation], fn func(context.Context, *Tx) error) (Status, error) {
+	if r.LookupOnly && !db.Parallel {
+		return db.Run(ctx, q, true, fn)
+	}
 	ctx, cancel := context.WithTimeout(ctx, db.Timeout)
 	defer cancel()
-	for tries := 0; ; tries++ {
-		status, err := db.once(ctx, q, write, fn)
-		if status != Conflict || tries >= 4 {
+	stats := Trace(ctx)
+	if db.Parallel {
+		start := time.Now()
+		release, err := takeLane(ctx, q)
+		stats.Wait += time.Since(start)
+		if err != nil {
+			return RolledBack, err
+		}
+		status, err := db.retry(ctx, AllocateLane, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+			start := time.Now()
+			t, err := db.bindLane(ctx, tx, q, r)
+			stats.Bind += time.Since(start)
+			if err != nil {
+				return false, err
+			}
+			stats.Parallel = true
+			err = fn(ctx, t)
+			return t.Loading, err
+		})
+		release()
+		if !errors.Is(err, ErrWholePool) {
 			return status, err
 		}
+		stats.Parallel = false
+	}
+	start := time.Now()
+	release, err := (writerKey{queue: q, claim: true}).acquire(ctx)
+	stats.Wait += time.Since(start)
+	if err != nil {
+		return RolledBack, err
+	}
+	defer release()
+	return db.Transaction(ctx, q, true, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		start := time.Now()
+		t, err := db.bindClaim(ctx, tx, q, cache)
+		stats.Bind += time.Since(start)
+		if err != nil {
+			return false, err
+		}
+		return true, fn(ctx, t)
+	})
+}
+
+// 同一队列的授权 ID 唯一确定授权内容（BindReview 校验）。每次仍在池锁内
+// 比较实际库身份和授权 ID，预留、进展、占用、时钟和本次裁决永不复用。
+func (db DB) bindClaim(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, cache *atomic.Pointer[task.Allocation]) (*Tx, error) {
+	old := cache.Load()
+	if old == nil || old.Queue != q || old.ID.Epoch == 0 {
+		t, err := db.Bind(ctx, tx, q, true)
+		if err == nil && t.Allocation.ID.Epoch != 0 {
+			a := t.Allocation.Clone()
+			cache.Store(&a)
+		}
+		return t, err
+	}
+	t := &Tx{Tx: tx, Schema: db.Schema, Key: Key(q.Pool), Ref: q, writing: true}
+	var a, r, p []byte
+	// 已经有执行在提交时不拿着旧快照排队，避免读到已结束的执行后才在业务写入阶段发生 SSI 冲突。
+	control := db.Schema + ".control"
+	err := tx.QueryRowContext(ctx, "WITH target AS (SELECT pool FROM "+control+" WHERE pool=$1 FOR NO KEY UPDATE NOWAIT) UPDATE "+control+" c SET revision=revision+1 FROM target,"+db.Schema+
+		".queue_identity i WHERE c.pool=target.pool AND i.scope=$2 AND c.kind=$3 RETURNING c.revision::text,CASE WHEN c.allocation->'ID'=$4::jsonb THEN NULL ELSE c.allocation END,c.reservations,c.progress,clock_timestamp()", t.Key, q.Scope, db.Kind, Key(old.ID)).Scan(&t.Version, &a, &r, &p, &t.At)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrScope
+	}
+	if err != nil {
+		return nil, lockError(err)
+	}
+	t.At = t.At.UTC()
+	if db.Kind == "table" {
+		if _, err = t.ExecContext(ctx, "SELECT revision FROM "+db.Schema+".claim_lanes WHERE pool=$1 FOR SHARE", t.Key); err != nil {
+			return nil, err
+		}
+	}
+	if a == nil {
+		t.Allocation = old.Clone()
+	} else {
+		if err = json.Unmarshal(a, &t.Allocation); err != nil {
+			return nil, err
+		}
+		if t.Allocation.Queue != q {
+			return nil, ErrScope
+		}
+		next := t.Allocation.Clone()
+		cache.Store(&next)
+	}
+	if err = json.Unmarshal(r, &t.Reservations); err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(p, &t.Progress); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func (db DB) Run(ctx context.Context, q protocol.QueueRef, write bool, fn func(context.Context, *Tx) error) (Status, error) {
+	return db.Transaction(ctx, q, write, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		t, err := db.Bind(ctx, tx, q, write)
+		if err != nil {
+			return false, err
+		}
+		return true, fn(ctx, t)
+	})
+}
+
+// 纯执行记录更新限定为同一任务，持有排他任务锁。除续期外还持有共享池锁。
+// 默认 Finish、共享分配和管理写入使用 Serializable。独立单行写回须由宿主明确声明。
+type Access int
+
+const (
+	Observe Access = iota
+	RenewLease
+	UpdateAttempt
+	SubmitResult
+	AllocateLane
+	FinishRow
+)
+
+// 只对 SDK 自己的 NOWAIT 语句处理锁忙。业务 SQL 的锁超时按原错误传播。
+func lockError(err error) error {
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) && state.SQLState() == "55P03" {
+		return ErrChanged
+	}
+	return err
+}
+
+// 首次锁定任务时一并读取执行与任务，限当前事务、当前尝试使用一次。
+type lockedExecution struct {
+	id                  task.ExecutionID
+	job, attempt, token []byte
+}
+
+// Execution 只处理已分配的执行。先锁同一个任务，再检查尝试、取消及期限。
+// 不修改授权或增加占用。串行化冲突会重新取快照，查证也等待原提交结束。
+func (db DB) Execution(ctx context.Context, q protocol.QueueRef, id task.ExecutionID, access Access, fn func(context.Context, *Tx) error) (Status, error) {
+	write := access != Observe
+	if q.Scope != db.Scope || q.Pool.Namespace == "" || q.Pool.Name == "" || write && (id.TaskID == "" || id.AttemptID == "") {
+		return RolledBack, ErrScope
+	}
+	ctx, cancel := context.WithTimeout(ctx, db.Timeout)
+	defer cancel()
+	if db.Parallel && !db.SingleRowFinish && access == SubmitResult {
+		release, err := (writerKey{queue: q, submit: true}).acquire(ctx)
+		if err != nil {
+			return RolledBack, err
+		}
+		defer release()
+	}
+	if write && access != RenewLease {
+		release, err := (writerKey{queue: q}).enter(ctx, true)
+		if err != nil {
+			return RolledBack, err
+		}
+		defer release()
+	}
+	if db.SingleRowFinish && access == SubmitResult {
+		access = FinishRow
+	}
+	return db.retry(ctx, access, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		t := &Tx{Tx: tx, Schema: db.Schema, Ref: q, Key: Key(q.Pool)}
+		if db.Parallel && write && access != RenewLease {
+			if err := shared(ctx, tx, q); err != nil {
+				return false, err
+			}
+		}
+		// 身份校验和行锁在同一条语句内。只读监听允许控制行尚未创建。
+		query := "SELECT clock_timestamp() FROM " + db.Schema + ".queue_identity i LEFT JOIN " + db.Schema + ".control c ON c.pool=$1 WHERE i.scope=$2 AND (c.kind=$3 OR c.kind IS NULL)"
+		checkIdentity := query
+		args := []any{t.Key, q.Scope, db.Kind}
+		dest := []any{&t.At}
+		if write {
+			// 执行之间共享授权读锁，避免分配快照与执行权的变化交错。
+			// 只锁当前任务，不读取控制行中的授权文档，不更新池版本。
+			t.locked = &lockedExecution{id: id}
+			query = "SELECT clock_timestamp(),j.data,a.data,a.token FROM " + db.Schema + ".queue_identity i JOIN " + db.Schema + ".control c ON c.pool=$1 JOIN " + db.Schema + ".jobs j ON j.pool=c.pool AND j.task_id=$4 LEFT JOIN " + db.Schema + ".attempts a ON a.pool=j.pool AND a.task_id=j.task_id AND a.id=$5 WHERE i.scope=$2 AND c.kind=$3 FOR UPDATE OF j"
+			// 续期只延长仍有效的同一执行，允许与其他任务的领取并行。过期判断在 Active 中复核。
+			if access != RenewLease {
+				query += " FOR SHARE OF c"
+			}
+			args = append(args, id.TaskID, id.AttemptID)
+			dest = append(dest, &t.locked.job, &t.locked.attempt, &t.locked.token)
+		}
+		err := tx.QueryRowContext(ctx, query, args...).Scan(dest...)
+		if write && errors.Is(err, sql.ErrNoRows) {
+			// 区分缺失任务和队列身份不符。任务不存在时交给执行校验返回失权。
+			err = tx.QueryRowContext(ctx, checkIdentity, args[:3]...).Scan(&t.At)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrScope
+		}
+		if err != nil {
+			return false, err
+		}
+		t.At = t.At.UTC()
+		return access == SubmitResult || access == FinishRow, fn(ctx, t)
+	})
+}
+
+// Transaction 共享事务期限和冲突重试。回调返回是否已经进入业务操作。
+func (db DB) Transaction(ctx context.Context, q protocol.QueueRef, write bool, fn func(context.Context, *sql.Tx) (bool, error)) (Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, db.Timeout)
+	defer cancel()
+	if write {
+		release, err := (writerKey{queue: q}).acquire(ctx)
+		if err != nil {
+			return RolledBack, err
+		}
+		defer release()
+	}
+	if write {
+		if db.Parallel {
+			unlock, err := db.pin(ctx, q)
+			if err != nil {
+				return RolledBack, err
+			}
+			defer unlock()
+		}
+		return db.retry(ctx, SubmitResult, fn)
+	}
+	return db.retry(ctx, Observe, fn)
+}
+
+func (db DB) retry(ctx context.Context, access Access, fn func(context.Context, *sql.Tx) (bool, error)) (Status, error) {
+	// 抢同池控制行时，等待者的可串行化快照可能已过期。尚未进入回调的
+	// 写冲突单独计数，避免短时间内的领取、续租和提交耗尽业务事务重试额度。
+	calls := 0
+	for tries := 0; ; tries++ {
+		status, err := db.once(ctx, access, func(ctx context.Context, tx *sql.Tx) error {
+			called, err := fn(ctx, tx)
+			if called {
+				calls++
+			}
+			return err
+		})
+		if status == Conflict {
+			if st, ok := ctx.Value(traceKey{}).(*Stats); ok {
+				st.Conflicts++
+			}
+		}
+		if status != Conflict || calls >= 5 {
+			return status, err
+		}
+		// 池锁忙时单次等待不超过 17ms，避免少数进程反复错过短暂的空窗。
+		backoff := min(tries, 7)
+		if access == AllocateLane && calls == 0 {
+			// 已释放的候选锁和过期行快照必须重新选取，长退避会占住有限的并发名额。
+			backoff = min(backoff, 2)
+		} else if calls == 0 && errors.Is(err, ErrChanged) {
+			backoff = min(backoff, 4)
+		}
+		delay := time.Millisecond + time.Duration(rand.Int64N(int64(time.Millisecond<<backoff)))
 		select {
 		case <-ctx.Done():
 			return RolledBack, ctx.Err()
-		case <-time.After(time.Millisecond << tries):
+		case <-time.After(delay):
 		}
 	}
 }
 
-func (db DB) once(ctx context.Context, q protocol.QueueRef, write bool, fn func(context.Context, *Tx) error) (Status, error) {
+func (db DB) once(ctx context.Context, access Access, fn func(context.Context, *sql.Tx) error) (Status, error) {
 	level := sql.LevelRepeatableRead
-	if write {
+	if access == SubmitResult {
 		level = sql.LevelSerializable
 	}
-	tx, err := db.Conn.BeginTx(ctx, &sql.TxOptions{Isolation: level, ReadOnly: !write})
+	st, _ := ctx.Value(traceKey{}).(*Stats)
+	start := time.Now()
+	begin := db.Conn.BeginTx
+	if db.pinned != nil {
+		begin = db.pinned.BeginTx
+	}
+	tx, err := begin(ctx, &sql.TxOptions{Isolation: level, ReadOnly: access == Observe})
+	if st != nil {
+		st.Begin += time.Since(start)
+	}
 	if err != nil {
 		return RolledBack, err
 	}
 	defer tx.Rollback()
-	t, err := db.Bind(ctx, tx, q, write)
-	if err == nil {
-		err = fn(ctx, t)
-	}
+	err = fn(ctx, tx)
 	if err != nil {
 		if Retryable(err) {
 			return Conflict, err
 		}
 		return RolledBack, err
 	}
-	if err = tx.Commit(); err != nil {
+	start = time.Now()
+	err = tx.Commit()
+	if st != nil {
+		st.Commit += time.Since(start)
+	}
+	if err != nil {
 		if Retryable(err) {
 			return Conflict, err
 		}

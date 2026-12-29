@@ -14,6 +14,7 @@ import (
 // 路由由引擎按登记范围和兼容性匹配。
 // 常驻身份无需 Guest，竞价身份必须提供 Guest。Module 可以为空。
 type Bindings struct {
+	Events     chan<- Event // 可选。非阻塞，通道满时丢弃，Run 返回后由宿主关闭。
 	Config     Config
 	Control    Control
 	Tasks      task.TaskSource
@@ -26,14 +27,17 @@ type Bindings struct {
 // Config 的 Pool、Source 和 Build 在一次 Run 内固定。
 // ResidentID 仅常驻必填。WorkRoot 仅在某个处理器要求隔离目录时需要。
 type Config struct {
-	Pool       protocol.Pool
-	Source     protocol.Source
-	ResidentID string
-	Build      protocol.Build
-	Features   []string // 本次构建实际提供的协议扩展。
-	WorkRoot   string
-	Tuning     Tuning
-	Timing     Timing
+	Pool           protocol.Pool
+	Source         protocol.Source
+	ResidentID     string
+	Build          protocol.Build
+	Features       []string // 本次构建实际提供的协议扩展。
+	WorkRoot       string
+	CreateWorkRoot bool // 显式允许为需要隔离目录的处理器创建缺失目录。
+	// MinFreeBytes 非零时在就绪与心跳复查工作卷。低于阈值或查询失败只停新领取。
+	MinFreeBytes uint64
+	Tuning       Tuning
+	Timing       Timing
 }
 
 // Tuning 是可在线整体替换的本地限制。Slots 缺省为 1，MaxPrefetch 为零时关闭预取。
@@ -45,7 +49,9 @@ type Tuning struct {
 	ClaimTimeout    time.Duration
 	CommitTimeout   time.Duration
 	CollectInterval time.Duration
-	MaxMetrics      int
+	// ProgressInterval 非零时合并同一阶段的连续进度，只发送最新值。阶段变化立即报告。
+	ProgressInterval time.Duration
+	MaxMetrics       int
 }
 
 // 默认心跳间隔和领任务超时均应短于有效许可期，任务续期另按执行权期限判断。
@@ -58,6 +64,7 @@ const (
 // Timing 是可选的启动与生命周期时限。零值采用 SDK 默认值，负值无效。
 // 注册时核对心跳与许可时长，有租约的任务源还需核对续期提前量。
 type Timing struct {
+	RegistrationTimeout  time.Duration // 一轮注册的总时限，默认 10 分钟。临时失败沿用原 BootID。
 	PrepareTimeout       time.Duration
 	CleanupTimeout       time.Duration
 	HeartbeatInterval    time.Duration
@@ -66,5 +73,8 @@ type Timing struct {
 	CheckTimeout         time.Duration
 	RenewBefore          time.Duration
 	DrainTimeout         time.Duration
-	CollectTimeout       time.Duration
+	// DrainBeforeExpiry 非零时在 Bindings.ValidUntil 之前主动排空。
+	// 宿主仍负责取得新凭据并重新启动。零值只执行硬截止。
+	DrainBeforeExpiry time.Duration
+	CollectTimeout    time.Duration
 }

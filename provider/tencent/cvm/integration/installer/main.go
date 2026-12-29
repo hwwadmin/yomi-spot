@@ -4,12 +4,9 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/hwwadmin/yomi-spot/provider/tencent/cvm/integration/internal/smoke"
 	"github.com/hwwadmin/yomi-spot/provider/tencent/guest"
@@ -33,17 +30,11 @@ func main() {
 	if err != nil {
 		log.Fatal("invalid release key")
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := client.Get("http://metadata.tencentyun.com/latest/user-data")
-	if err != nil || res.StatusCode != http.StatusOK {
+	id, err := g.DeploymentID(context.Background())
+	if err != nil {
 		log.Fatal("deployment ID unavailable")
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 129))
-	res.Body.Close()
-	if err != nil || len(data) > 128 {
-		log.Fatal("invalid deployment ID")
-	}
-	if err = smoke.Install("/mnt/yomi-releases", "/opt/yomi-smoke/release", strings.TrimSpace(string(data)), pub); err != nil {
+	if err = smoke.Install("/mnt/yomi-releases", "/opt/yomi-smoke/release", id, pub); err != nil {
 		log.Fatal("release installation failed")
 	}
 }

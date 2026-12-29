@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/engine"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/provider"
+	"github.com/hwwadmin/yomi-spot/task"
 )
 
 type fake struct {
@@ -246,5 +248,42 @@ func TestDiscoveryPages(t *testing.T) {
 		if (err == nil) != (mode == "full") || inv.Complete != (mode == "full") {
 			t.Fatal(mode, err)
 		}
+	}
+}
+
+func TestPoolPreflightBeforePurchase(t *testing.T) {
+	a, api := setup(t)
+	req := request()
+	if err := a.ValidateLaunch(own.Pool, req.DeploymentID); err != nil {
+		t.Fatal(err)
+	}
+	if a.ValidateLaunch(protocol.Pool{Namespace: "x", Name: "../bad"}, "v1") == nil {
+		t.Fatal("unsafe tag")
+	}
+	zero := 0
+	cfg := engine.PoolConfig{Routing: task.Routing{Queue: protocol.QueueRef{Pool: own.Pool, Scope: "test"}, Routes: []protocol.Route{{Queue: "q", Type: protocol.TaskType{Name: "job", InputVersion: "1", OutputVersion: "1"}}}}, Spot: &engine.SpotConfig{FixedDemandSlots: &zero, Scaling: engine.ScalingPolicy{MaxSpotNodes: 1}}}
+	deps := engine.PoolDependencies{Providers: []engine.ProviderBinding{{Provider: a, Profile: provider.Profile{Scope: scope, Candidates: []provider.Candidate{req.Candidate}}}}}
+	if engine.ValidatePool(engine.Config{ControllerID: "test"}, cfg, deps) == nil || len(api.calls) != 0 {
+		t.Fatal("invalid launch reached cloud")
+	}
+}
+
+func TestBindMachines(t *testing.T) {
+	c := config(&fake{})
+	m := Machine{Candidate: request().Candidate, Template: c.Templates["small"]}
+	if _, err := Bind(scope, c, m); err == nil {
+		t.Fatal("duplicate configuration accepted")
+	}
+	c.Templates = nil
+	if _, err := Bind(scope, c, m, m); err == nil {
+		t.Fatal("duplicate key accepted")
+	}
+	b, err := Bind(scope, c, m)
+	if err != nil || b.Profile.Scope != scope || len(b.Profile.Candidates) != 1 || b.Provider == nil {
+		t.Fatal(b.Profile, err)
+	}
+	m.Template.SecurityGroupIDs[0] = "other"
+	if b.Provider.(*Adapter).templates["small"].SecurityGroupIDs[0] != "sg-1" {
+		t.Fatal("template not copied")
 	}
 }

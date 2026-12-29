@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -15,13 +16,16 @@ type Limits struct {
 	Slots, MaxPrefetch          int
 	Types                       []protocol.TypeLimit
 	ClaimTimeout, CommitTimeout time.Duration
+	ProgressInterval            time.Duration
 }
 
 type Handler func(context.Context, task.Execution, []byte, func(context.Context, task.Progress) error) task.Completion
 
 // Executor 串行发起领取。已取得的执行各自管理续期和收尾，不阻塞下一次领取。
 type Executor struct {
+	Observe                                  func(string, task.Execution, task.Outcome) // 只在启动前设置。
 	blocked                                  bool
+	draining                                 bool
 	idleDelay                                time.Duration
 	mu                                       sync.Mutex
 	ctx                                      context.Context
@@ -49,6 +53,12 @@ type job struct {
 
 func New(ctx context.Context, source task.TaskSource, h Handler, l Limits, renewBefore time.Duration) *Executor {
 	return &Executor{ctx: ctx, source: source, handle: h, limits: l, renewBefore: renewBefore, wake: make(chan struct{}, 1), jobs: make(map[string]*job)}
+}
+
+func (e *Executor) emit(code string, x task.Execution, out task.Outcome) {
+	if e.Observe != nil {
+		e.Observe(code, x, out)
+	}
 }
 
 func (e *Executor) signal() {
@@ -81,7 +91,7 @@ func (e *Executor) Apply(ctx context.Context, c protocol.Command) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// 抢占是本次运行的终态。迟到的心跳回包不能重启领取，也不能打断抢占上报。
-	if e.interrupted || e.blocked {
+	if e.interrupted || e.blocked || e.draining {
 		return nil
 	}
 	if !time.Now().Before(c.Permit.ExpiresAt) {
@@ -90,7 +100,7 @@ func (e *Executor) Apply(ctx context.Context, c protocol.Command) error {
 	if e.command.Version != 0 && (c.Session != e.command.Session || c.Version < e.command.Version) {
 		return errors.New("stale command")
 	}
-	if c.Version != e.command.Version {
+	if !e.enabled || c.Version != e.command.Version && !sameCapacity(e.command.Permit, c.Permit) {
 		e.next = time.Time{}
 		e.idleDelay = 0
 	}
@@ -98,6 +108,20 @@ func (e *Executor) Apply(ctx context.Context, c protocol.Command) error {
 	e.enabled = true
 	e.signal()
 	return nil
+}
+
+// 延长相同领取额度时保留空闲退避，恢复领取或真正改变容量时立即重查。
+func sameCapacity(a, b *protocol.Permit) bool {
+	return a != nil && b != nil && a.Mode == b.Mode && a.Quota == b.Quota && a.MaxPrefetch == b.MaxPrefetch &&
+		a.ReservationWindow == b.ReservationWindow && slices.Equal(a.RouteQuotas, b.RouteQuotas) && reflect.DeepEqual(a.Capacity, b.Capacity)
+}
+
+// Drain 封住本次运行的领取入口，包括已经发出的心跳所带回的新许可。
+func (e *Executor) Drain() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.draining = true
+	e.stopClaimsLocked()
 }
 
 func (e *Executor) StopClaims(context.Context) error {
@@ -313,7 +337,10 @@ func (e *Executor) pull() bool {
 		if p.GrantVersion.Epoch != 0 {
 			req.Decide = task.BindClaim(req, p.ReservationWindow)
 		}
-		r, _ := e.source.Claim(ctx, req)
+		r, claimErr := e.source.Claim(ctx, req)
+		if claimErr != nil && ctx.Err() == nil {
+			e.emit("claim_error", task.Execution{ID: task.ExecutionID{Session: c.Session}}, "")
+		}
 		if r.RequestID != req.RequestID {
 			r = task.ClaimResult{RequestID: req.RequestID, Decision: task.Unknown}
 		}
@@ -344,7 +371,18 @@ func (e *Executor) pull() bool {
 		accepted = true
 	}
 	if !accepted {
-		e.idleDelay = min(800*time.Millisecond, max(40*time.Millisecond, 2*e.idleDelay))
+		if len(results) == 1 && results[0].Decision == task.NotApplied && results[0].Reason == task.GrantInvalid {
+			// 当前许可已明确失效，等待心跳刷新。迟到的拒绝不能停止新指令。
+			if e.command.Version == c.Version {
+				e.stopClaimsLocked()
+			}
+			return false
+		}
+		ceiling := 800 * time.Millisecond
+		if len(results) == 1 && results[0].Decision == task.NotApplied && results[0].Reason == task.NoMatchingWork {
+			ceiling = 3 * time.Second
+		}
+		e.idleDelay = min(ceiling, max(40*time.Millisecond, 2*e.idleDelay))
 		if p.ReservationWindow > 0 {
 			e.idleDelay = min(e.idleDelay, max(10*time.Millisecond, p.ReservationWindow/3))
 		}

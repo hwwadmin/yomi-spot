@@ -125,6 +125,14 @@ func New(scope provider.Scope, c Config) (*Adapter, error) {
 	return a, nil
 }
 
+// ValidateLaunch 与创建时使用相同的标签和部署标识约束。不会调用云 API。
+func (a *Adapter) ValidateLaunch(p protocol.Pool, id string) error {
+	if !deploy.ValidID(p.Namespace) || !deploy.ValidID(p.Name) || !deploy.ValidID(id) || !a.expires.IsZero() && !time.Now().Before(a.expires) {
+		return errConfig
+	}
+	return nil
+}
+
 func (a *Adapter) Validate(p provider.Profile) error {
 	if p.Scope != a.scope || len(p.Candidates) == 0 {
 		return errConfig

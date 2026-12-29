@@ -5,3 +5,6 @@ use (
 	./postgres
 	./provider/tencent/cvm
 )
+
+// 仅在本仓库内联调待发布的核心版本。外部项目按 go.mod 解析。
+replace github.com/hwwadmin/yomi-spot v0.1.0-rc.1 => .

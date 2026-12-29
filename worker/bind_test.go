@@ -28,7 +28,7 @@ func TestBindAndCleanup(t *testing.T) {
 	})
 	b.NeedsWorkDir = true
 	x := task.Execution{ID: task.ExecutionID{TaskID: "t", AttemptID: "one"}}
-	got := b.invoke(context.Background(), t.TempDir(), x, []byte("21"), nil)
+	got := b.invoke(context.Background(), t.TempDir(), x, []byte("21"), nil, nil)
 	if got.Outcome != task.Succeeded || string(got.Output) != "42" {
 		t.Fatal(got)
 	}
@@ -41,19 +41,19 @@ func TestHandlerFailures(t *testing.T) {
 	ctx := context.Background()
 	x := task.Execution{}
 	bad := Bind(number, func(context.Context, int) (int, error) { panic("sensitive") })
-	if got := bad.invoke(ctx, "", x, []byte("!"), nil); got.Cause != task.InvalidInput || got.Outcome != task.Failed {
+	if got := bad.invoke(ctx, "", x, []byte("!"), nil, nil); got.Cause != task.InvalidInput || got.Outcome != task.Failed {
 		t.Fatal(got)
 	}
-	if got := bad.invoke(ctx, "", x, []byte("0"), nil); got.ReasonCode != "handler_panic" || got.Outcome != task.Retryable {
+	if got := bad.invoke(ctx, "", x, []byte("0"), nil, nil); got.ReasonCode != "handler_panic" || got.Outcome != task.Retryable {
 		t.Fatal(got)
 	}
 	failing := Bind(number, func(context.Context, int) (int, error) { return 0, errors.New("secret") })
 	failing.Classify = func(error) Failure { return Failure{Code: "not_found"} }
-	if got := failing.invoke(ctx, "", x, []byte("1"), nil); got.Outcome != task.Failed || got.ReasonCode != "not_found" {
+	if got := failing.invoke(ctx, "", x, []byte("1"), nil, nil); got.Outcome != task.Failed || got.ReasonCode != "not_found" {
 		t.Fatal(got)
 	}
 	out := Bind(task.Definition[int, chan int]{Type: number.Type}, func(context.Context, int) (chan int, error) { return make(chan int), nil })
-	if got := out.invoke(ctx, "", x, []byte("1"), nil); got.Outcome != task.Failed || got.Cause != task.InvalidOutput {
+	if got := out.invoke(ctx, "", x, []byte("1"), nil, nil); got.Outcome != task.Failed || got.Cause != task.InvalidOutput {
 		t.Fatal(got)
 	}
 }
