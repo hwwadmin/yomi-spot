@@ -2,9 +2,21 @@
 
 **当前实现**　[最小示例](../examples/minimal/main.go)和[混合池示例](../examples/mixed/main.go)使用进程内依赖。[PostgreSQL 集成测试](../postgres/integration/lifecycle_test.go)运行标准队列和已有业务表。[腾讯云联调示例](../provider/tencent/cvm/integration/README.md)展示签名安装、业务配置注入和独立进程注册，实机测试默认关闭。
 
-1. 常驻服务用 `engine.New()` 创建引擎，启动 `Run` 并登记 `ApplyPool`。每个引擎实例运行一次。控制调用按序处理，池更新要等待在途调用完成，宿主在 `Retirement.Done` 关闭后释放旧依赖。
+1. 常驻服务用 `engine.New()` 创建引擎，启动 `Run` 并登记 `ApplyPool`。每个引擎实例运行一次。同池操作按序处理，各池独立调度。共享存储、提供商和回调须支持跨池并发。池更新等待本池在途调用完成，宿主在 `Retirement.Done` 关闭后释放旧依赖。
 2. 业务程序把共享的 `task.Definition[I,O]` 和处理函数交给 `worker.Bind`，通过 `worker.New().Run` 传入 `Bindings`。原生任务源最少只实现 `Claim` 和 `Commit`。需要控制能力时，用 `task.SchedulerFor` 汇集同一对象实现的接口。
 3. 控制通道由宿主认证。切换池的领取模式时先停旧 Worker，再用同一处理器重新注册。引擎与 Worker 的依赖调用都应遵守上下文取消，SDK 会等待已发起的调用结束。
+
+### 复用已有的 HTTPS 服务
+
+宿主在认证中间件后挂载 [controlhttp.Handler](../controlhttp/http.go)，以验证过的身份构造 `engine.Identity`，竞价 Worker 还须核对平台实例。不要信任请求正文自报的身份。使用子路径时由宿主路由剥离前缀。Worker 将控制端 HTTPS 前缀与宿主已装配认证的 `*http.Client` 交给 `controlhttp.NewClient`，将返回值注入 `Bindings.Control`。客户端拒绝重定向。控制接口只处理注册、心跳、离开和部署上报，任务通过独立的任务源领取。
+
+[控制端接管测试](../integration/takeover_test.go)使用两次启动的引擎和同一个状态库。宿主先取得租约并重新注入配置。确认原身份及最新会话后，控制端通过心跳请求重新注册。骨架停止领取，维持原执行的续期和提交，待占用归零后带旧会话换代注册。人工暂停会保留，`Prepare` 不重跑。旧代、已离开和已失效会话不能重新取得许可。网络错误本身不触发换代。
+
+### 资源不足与长任务
+
+`Module.Check` 会在首次就绪和运行中的有效 `Run` 响应后复查，适合轻量依赖及容量检查。返回未就绪只停新领取。处理器确认本机资源不足时可返回 `worker.ErrResourceUnavailable`，骨架停领并归还原任务，不消耗业务失败次数。建议同时提供 `Check`，由其确认资源恢复。未提供时，短暂停领后会按下一次有效心跳重新尝试。自有任务源须提供归还能力或可靠的执行权过期恢复。
+
+[分批导出](../examples/artifacts/export.go)使用独立工作目录、进度上报和上下文取消。接入方决定产物格式、存储位置和最终发布条件。示例使用同一文件系统内的目录改名，临时目录由骨架回收，未被业务引用的外部产物由项目清理。
 
 **调度引擎决定 Worker 应该处于什么状态，SDK 骨架负责达到并报告这个状态。** 接入方把引擎嵌入常驻服务，再基于 Worker 骨架定义业务模块。骨架与业务模块一起编译成节点上运行的 Worker 程序。
 
@@ -71,7 +83,7 @@
 | 已有 PostgreSQL 业务表 | [业务表映射](../postgres/pgqueue/table.go) | `Table.List` 提供未终结工作查询，`Mapping.Load` 读取输入，`Mapping.Finish` 写业务状态。SDK 负责执行查询、排序分页、授权、重试和查证 |
 | 已有消息队列 | 项目自有消息适配器 | 接入消费、确认和重投，保护业务结果免受过期执行影响。将本地已取但尚未执行的消息纳入占用 |
 
-第一期建议随 SDK 提供一个可选的 PostgreSQL 任务源，独立于控制端核心。这样新项目可以直接使用一套完整路径，已有任务系统的项目也可以完全不引入该组件。
+SDK 提供可选的 PostgreSQL 任务源，独立于控制端核心。这样新项目可以直接使用一套完整路径，已有任务系统的项目也可以完全不引入该组件。
 
 ## 3. 业务如何使用 Worker 骨架
 
@@ -188,11 +200,11 @@
 
 ## 5. 自有任务系统如何接入
 
-**已有 PostgreSQL 表。** 两端共享 [`Table`](../postgres/pgqueue/table.go) 和映射定义。`List` 只返回本池未终结工作查询及参数，排序、分页、时间和占用过滤交给 SDK。常驻服务提取全部类型的 `Finish`，用于零 Worker 时的到期维护。调度端账号须能完成该分支的条件写入，无需授权读取任务输入。
+**已有 PostgreSQL 表。** 两端共享 [Table](../postgres/pgqueue/table.go) 和映射。单类型控制端用 `pgqueue.OpenMappedScheduler` 复用 `Finish`。没有截止时间的池也可用不带终结绑定的 `pgqueue.OpenTableScheduler`。
 
-Worker 用 [`tableworker.BindFunc`](../postgres/pgqueue/tableworker/binding.go) 一次绑定 `Mapping[I,O]` 与 `worker.Handler[I,O]`。把 `OpenFunc` 交付的执行端放到 `Bindings.Tasks`，留空 `Handlers`。骨架从 `BoundSource` 读取绑定，注册前拒绝重复或缺失的类型。各 Worker 可绑定不同类型子集。
+单类型 Worker 可用 [tableworker.OpenSingle](../postgres/pgqueue/tableworker/open.go) 一次绑定 `Mapping[I,O]` 与 `worker.Handler[I,O]`。需要额外执行选项或多个任务类型时用 `tableworker.Bind` 和 `tableworker.Open`。将返回值放到 `Bindings.Tasks`，留空 `Handlers`。各 Worker 可以绑定不同类型子集。
 
-`Load` 区分有效输入、行变化和永久无效。永久无效时由 SDK 在原短事务内复用 `Finish` 终结该版本。正常领取提交后才运行处理器。结果写回使用另一笔短事务，按 `Outcome` 和 `Cause` 裁决。回滚后回调可能重入。详见[三个回调的约定](./task-sources.md)。两种 PostgreSQL 入口的重试只由 `PoolConfig.Retry` 指定，Worker 不另填策略。
+`Load` 区分有效输入、行变化和永久无效。永久无效时由 SDK 在原短事务内复用 `Finish` 终结该版本。正常领取提交后才运行处理器。结果写回使用另一笔短事务，按 `Outcome` 和 `Cause` 裁决。回滚后回调可能重入。详见[三个回调的约定](./task-sources.md)。两种 PostgreSQL 入口的重试由 `PoolConfig.Retry` 和可选的 `RetryByCode` 指定，Worker 不另填策略。
 
 **已有原生队列。** 项目在自己的仓库对接原生消费与确认机制。处理器继续使用业务输入和输出。每种任务系统接入一次，一组处理器可以共用同一个适配器。
 
@@ -219,7 +231,7 @@ Worker 用 [`tableworker.BindFunc`](../postgres/pgqueue/tableworker/binding.go) 
 | 提交与查证 | 条件写入结果和业务变化。响应丢失时按执行身份查证或幂等重提 | 先按业务键和版本保护业务写入，再确认消息。确认结果未知时允许安全重投，不能重复产生业务副作用 |
 | 排空与故障恢复 | 在途工作收尾，剩余任务通过条件归还或过期回收恢复 | 停止接收，核对待处理、执行和未确认消息。按队列能力归还或重投，不要求额外建设租约表 |
 
-**接口按实际能力提供。** 两个 PostgreSQL 执行入口交付的任务源可直接用于 `Bindings.Tasks`。选择直接适配原生系统时，基础方法为 `Claim` 和 `Commit`。按需伸缩增加 `Scope` 和 `Sample`，严格混合池再提供 `Capabilities` 和接收 `AdmissionRequest` 的 `ApplyAdmission`。同一对象可通过 [`SchedulerForFunc`](../task/scheduler.go) 收集控制能力。独立缓冲须能关闭并移交剩余工作。
+**接口按实际能力提供。** 两个 PostgreSQL 执行入口交付的任务源可直接用于 `Bindings.Tasks`。选择直接适配原生系统时，基础方法为 `Claim` 和 `Commit`。按需伸缩增加 `Scope` 和 `Sample`，严格混合池再提供 `Capabilities` 和接收 `AdmissionRequest` 的 `ApplyAdmission`。同一对象可通过 [`task.SchedulerFor`](../task/scheduler.go) 收集控制能力。独立缓冲须能关闭并移交剩余工作。
 
 | 现场 | [任务源裁决](../task/source.go)与骨架约定 |
 | --- | --- |

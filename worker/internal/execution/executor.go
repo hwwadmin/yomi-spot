@@ -21,6 +21,8 @@ type Handler func(context.Context, task.Execution, []byte, func(context.Context,
 
 // Executor 串行发起领取。已取得的执行各自管理续期和收尾，不阻塞下一次领取。
 type Executor struct {
+	blocked                                  bool
+	idleDelay                                time.Duration
 	mu                                       sync.Mutex
 	ctx                                      context.Context
 	source                                   task.TaskSource
@@ -63,6 +65,15 @@ func (e *Executor) Update(l Limits) {
 	e.signal()
 }
 
+// TakeResourceBlock 取走停领信号。并发出现的新信号仍阻止本轮 Apply。
+func (e *Executor) TakeResourceBlock() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	was := e.blocked
+	e.blocked = false
+	return was
+}
+
 func (e *Executor) Apply(ctx context.Context, c protocol.Command) error {
 	if c.Intent != protocol.Run || c.Permit == nil {
 		return e.StopClaims(ctx)
@@ -70,7 +81,7 @@ func (e *Executor) Apply(ctx context.Context, c protocol.Command) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// 抢占是本次运行的终态。迟到的心跳回包不能重启领取，也不能打断抢占上报。
-	if e.interrupted {
+	if e.interrupted || e.blocked {
 		return nil
 	}
 	if !time.Now().Before(c.Permit.ExpiresAt) {
@@ -81,6 +92,7 @@ func (e *Executor) Apply(ctx context.Context, c protocol.Command) error {
 	}
 	if c.Version != e.command.Version {
 		e.next = time.Time{}
+		e.idleDelay = 0
 	}
 	e.command = c.Clone()
 	e.enabled = true
@@ -122,7 +134,7 @@ func (e *Executor) Cancel(context.Context) error {
 func (e *Executor) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	s := Snapshot{ClaimsStopped: !e.enabled && !e.closing && e.poll == nil, PendingRenewals: make(map[task.ExecutionID]string)}
+	s := Snapshot{ResourceBlocked: e.blocked, ClaimsStopped: !e.enabled && !e.closing && e.poll == nil, PendingRenewals: make(map[task.ExecutionID]string)}
 	if e.poll != nil {
 		s.Occupied.Claiming++
 	}
@@ -195,11 +207,20 @@ func (e *Executor) Run(id protocol.Session) {
 		if e.pull() {
 			continue
 		}
+		e.mu.Lock()
+		delay := max(20*time.Millisecond, time.Until(e.next))
+		if e.closing {
+			delay = 20 * time.Millisecond
+		}
+		if e.enabled {
+			delay = min(delay, max(0, time.Until(e.command.Permit.ExpiresAt)))
+		}
+		e.mu.Unlock()
 		select {
 		case <-e.ctx.Done():
 			return
 		case <-e.wake:
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(delay):
 		}
 	}
 }
@@ -323,10 +344,16 @@ func (e *Executor) pull() bool {
 		accepted = true
 	}
 	if !accepted {
-		e.next = time.Now().Add(40 * time.Millisecond)
+		e.idleDelay = min(800*time.Millisecond, max(40*time.Millisecond, 2*e.idleDelay))
+		if p.ReservationWindow > 0 {
+			e.idleDelay = min(e.idleDelay, max(10*time.Millisecond, p.ReservationWindow/3))
+		}
+		e.next = time.Now().Add(e.idleDelay)
 		if retry.After(e.next) {
 			e.next = retry
 		}
+	} else {
+		e.idleDelay = 0
 	}
 	return accepted
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -15,7 +16,21 @@ import (
 	"github.com/hwwadmin/yomi-spot/task"
 )
 
+// 按本次事务所需的事实汇总候选。只有实际领取需要保留可由裁决选中的行。
+type readPurpose byte
+
+const (
+	claimRows readPurpose = iota
+	reviewRows
+	sampleRows
+	expireRows
+	typeRows
+)
+
 type view struct {
+	purpose        readPurpose
+	ranges         []task.ReadyRange
+	groups         []task.GroupDemand
 	ready, expired []txqueue.Job
 	active         []txqueue.Attempt
 	types          []protocol.TaskType
@@ -27,24 +42,61 @@ func (v *view) addType(typ protocol.TaskType) {
 	}
 }
 
-func (v *view) consider(j txqueue.Job, eligible bool, now time.Time) {
+func (v *view) group(r protocol.Route) *task.GroupDemand {
+	for i := range v.groups {
+		if v.groups[i].Route == r {
+			return &v.groups[i]
+		}
+	}
+	v.groups = append(v.groups, task.GroupDemand{Route: r})
+	return &v.groups[len(v.groups)-1]
+}
+
+func (v *view) consider(j txqueue.Job, eligible bool, now time.Time) error {
 	v.addType(j.Route.Type)
-	if j.ActiveID != "" {
-		return
+	if j.ActiveID != "" || v.purpose == typeRows {
+		return nil
 	}
 	due := j.ReadyAt
 	if j.RetryAt.After(due) {
 		due = j.RetryAt
 	}
 	if !j.Deadline.IsZero() && (!now.Before(j.Deadline) || !due.Before(j.Deadline)) {
-		v.expired = append(v.expired, j)
+		if v.purpose == expireRows {
+			v.expired = append(v.expired, j)
+		}
 	} else if eligible && !due.After(now) {
-		v.ready = append(v.ready, j)
+		switch v.purpose {
+		case claimRows, reviewRows:
+			if v.purpose == claimRows {
+				v.ready = append(v.ready, j)
+			}
+			if end := len(v.ranges) - 1; end >= 0 && v.ranges[end].Route == j.Route {
+				v.ranges[end].Count++
+			} else {
+				v.ranges = append(v.ranges, task.ReadyRange{Route: j.Route, Count: 1})
+			}
+		case sampleRows:
+			g := v.group(j.Route)
+			if due.IsZero() {
+				due = now
+			}
+			if g.Ready == 0 || due.Before(g.OldestReadyAt) {
+				g.OldestReadyAt = due
+			}
+			g.Ready++
+			weight := max(1, j.Weight)
+			if g.ReadyWeight > math.MaxInt64-weight {
+				return errInvalid
+			}
+			g.ReadyWeight += weight
+		}
 	}
+	return nil
 }
 
-func (q *queue) read(ctx context.Context, t *txqueue.Tx) (view, error) {
-	var v view
+func (q *queue) read(ctx context.Context, t *txqueue.Tx, purpose readPurpose) (view, error) {
+	v := view{purpose: purpose}
 	attempts, err := t.Active(ctx)
 	if err != nil {
 		return v, err
@@ -73,7 +125,9 @@ func (q *queue) read(ctx context.Context, t *txqueue.Tx) (view, error) {
 		if err = json.Unmarshal(data, &j); err != nil {
 			return v, err
 		}
-		v.consider(j, true, t.At)
+		if err = v.consider(j, true, t.At); err != nil {
+			return v, err
+		}
 	}
 	return v, rows.Err()
 }
@@ -93,7 +147,7 @@ func projection(cols []*sql.ColumnType, multi bool) (string, error) {
 			if typ != "TEXT" && typ != "VARCHAR" {
 				return "", errInvalid
 			}
-		case "priority":
+		case "priority", "weight":
 			if typ != "INT4" && typ != "INT8" && typ != "INT2" {
 				return "", errInvalid
 			}
@@ -116,7 +170,7 @@ func projection(cols []*sql.ColumnType, multi bool) (string, error) {
 		}
 		return def
 	}
-	parts := []string{"c.task_id", "c.version", pick("priority", "0") + " AS priority", pick("ready_at", "NULL::timestamptz") + " AS ready_at", pick("deadline", "NULL::timestamptz"), pick("dedup_key", "NULL::text"), pick("eligible", "true")}
+	parts := []string{"c.task_id", "c.version", pick("priority", "0") + " AS priority", pick("ready_at", "NULL::timestamptz") + " AS ready_at", pick("deadline", "NULL::timestamptz"), pick("dedup_key", "NULL::text"), pick("eligible", "true"), pick("weight", "1")}
 	for _, name := range []string{"type_name", "input_version", "output_version"} {
 		if multi && !present[name] {
 			return "", errInvalid
@@ -169,15 +223,20 @@ func (q *queue) candidates(ctx context.Context, t *txqueue.Tx, v *view) error {
 
 func (q *queue) page(t *txqueue.Tx, rows *sql.Rows, v *view, seen map[string]bool) (int, error) {
 	n := 0
+	var id, version string
+	var priority int
+	var weight int64
+	var ready, deadline sql.NullTime
+	var key, name, in, out sql.NullString
+	var eligible bool
+	var data []byte
+	var j txqueue.Job
 	for rows.Next() {
-		var id, version string
-		var priority int
-		var ready, deadline sql.NullTime
-		var key, name, in, out sql.NullString
-		var eligible bool
-		var data []byte
-		if err := rows.Scan(&id, &version, &priority, &ready, &deadline, &key, &eligible, &name, &in, &out, &data); err != nil {
+		if err := rows.Scan(&id, &version, &priority, &ready, &deadline, &key, &eligible, &weight, &name, &in, &out, &data); err != nil {
 			return n, err
+		}
+		if weight < 1 {
+			return n, errInvalid
 		}
 		if id == "" || version == "" || seen[id] {
 			return n, errors.New("missing or duplicate task identity")
@@ -190,21 +249,27 @@ func (q *queue) page(t *txqueue.Tx, rows *sql.Rows, v *view, seen map[string]boo
 				return n, errInvalid
 			}
 		}
-		var j txqueue.Job
+		j = txqueue.Job{}
 		if data != nil {
 			if err := json.Unmarshal(data, &j); err != nil {
 				return n, err
 			}
 		}
+		j.Weight = weight
 		j.Reference = task.Reference{Queue: t.Ref, TaskID: id}
 		j.Route, j.Version, j.Priority, j.DedupKey = route, version, priority, key.String
 		j.ReadyAt, j.Deadline = ready.Time.UTC(), deadline.Time.UTC()
-		v.consider(j, eligible, t.At)
+		if deadline.Valid && q.finalizers != nil && q.finalizers[route.Type].expire == nil {
+			return n, errInvalid
+		}
+		if err := v.consider(j, eligible, t.At); err != nil {
+			return n, err
+		}
 		n++
 	}
 	return n, rows.Err()
 }
 
 func jobRow(j txqueue.Job) Row {
-	return Row{Queue: j.Reference.Queue, TaskID: j.Reference.TaskID, Version: j.Version, Type: j.Route.Type, Priority: j.Priority, ReadyAt: j.ReadyAt, Deadline: j.Deadline, DedupKey: j.DedupKey}
+	return Row{Weight: max(1, j.Weight), Round: max(1, j.Round), Queue: j.Reference.Queue, TaskID: j.Reference.TaskID, Version: j.Version, Type: j.Route.Type, Priority: j.Priority, ReadyAt: j.ReadyAt, Deadline: j.Deadline, DedupKey: j.DedupKey}
 }

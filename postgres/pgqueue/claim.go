@@ -60,7 +60,7 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 				return errInvalid
 			}
 		}
-		v, err := e.q.read(ctx, t)
+		v, err := e.q.read(ctx, t, claimRows)
 		if err != nil {
 			return err
 		}
@@ -76,10 +76,17 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 		t.Reservations, t.Progress = p.NextReservations, facts.Progress
 		if p.Limit == 1 {
 			pick := p.Ranges[0]
-			if pick.Offset != 0 || pick.Count != 1 || pick.RangeIndex < 0 || pick.RangeIndex >= len(v.ready) {
+			if pick.Count != 1 || pick.RangeIndex < 0 || pick.RangeIndex >= len(facts.Ready) || pick.Offset < 0 || pick.Offset >= facts.Ready[pick.RangeIndex].Count {
 				return errInvalid
 			}
-			j := v.ready[pick.RangeIndex]
+			index := pick.Offset
+			for _, group := range facts.Ready[:pick.RangeIndex] {
+				index += group.Count
+			}
+			if index < 0 || index >= int64(len(v.ready)) {
+				return errInvalid
+			}
+			j := v.ready[index]
 			if !slices.Contains(r.Routes, j.Route) {
 				return errInvalid
 			}
@@ -145,8 +152,10 @@ func (e *executor) start(ctx context.Context, t *txqueue.Tx, s protocol.Session,
 		return nil, nil, errInvalid
 	}
 	if j.PlanVersion.Epoch == 0 {
+		j.RetryByCode = t.Allocation.RetryByCode
 		j.PlanVersion, j.RetryDelays = t.Allocation.ID, t.Allocation.RetryDelays
 	}
+	j.Round = max(1, j.Round)
 	j.Attempts++
 	j.ActiveID = protocol.NewID()
 	j.RetryAt = time.Time{}
@@ -160,7 +169,7 @@ func (e *executor) start(ctx context.Context, t *txqueue.Tx, s protocol.Session,
 	if err = t.SaveJob(ctx, j); err != nil {
 		return nil, nil, err
 	}
-	a := txqueue.Attempt{Execution: x, RowVersion: j.Version, Priority: j.Priority, ReadyAt: j.ReadyAt}
+	a := txqueue.Attempt{Round: j.Round, StartedAt: t.At, Execution: x, RowVersion: j.Version, Priority: j.Priority, ReadyAt: j.ReadyAt}
 	if err = t.SaveAttempt(ctx, a); err != nil {
 		return nil, nil, err
 	}

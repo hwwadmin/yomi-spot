@@ -69,3 +69,12 @@ func Open(ctx context.Context, db pgqueue.Binding, table pgqueue.Table, first Bi
 	}
 	return &source{src, handlers}, nil
 }
+
+// OpenSingle 绑定一种任务和处理器。需要设置处理时限、工作目录或错误分类时用 Bind 和 Open。
+func OpenSingle[I, O any](ctx context.Context, db pgqueue.Binding, table pgqueue.Table, m pgqueue.Mapping[I, O], h worker.Handler[I, O]) (Source, error) {
+	binding, err := Bind(m, h)
+	if err != nil {
+		return nil, err
+	}
+	return Open(ctx, db, table, binding)
+}

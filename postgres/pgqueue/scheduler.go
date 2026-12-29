@@ -2,6 +2,7 @@ package pgqueue
 
 import (
 	"context"
+
 	"slices"
 
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue/internal/txqueue"
@@ -27,9 +28,7 @@ func (v view) usage() task.UsageBySession {
 
 func (v view) facts(t *txqueue.Tx, next task.Allocation) task.DispatchFacts {
 	f := task.DispatchFacts{At: t.At, Version: t.Version, Complete: true, Allocation: t.Allocation, Occupied: v.usage(), Reservations: t.Reservations}
-	for _, j := range v.ready {
-		f.Ready = append(f.Ready, task.ReadyRange{Route: j.Route, Count: 1})
-	}
+	f.Ready = v.ranges
 	for _, a := range []task.Allocation{t.Allocation, next} {
 		for _, s := range a.Finishing {
 			if f.Occupied[s] == nil {
@@ -61,37 +60,15 @@ func (v view) facts(t *txqueue.Tx, next task.Allocation) task.DispatchFacts {
 
 func (q *queue) Sample(ctx context.Context, r task.SampleRequest) (d task.Demand, err error) {
 	_, err = q.run(ctx, r.Queue, false, func(ctx context.Context, t *txqueue.Tx) error {
-		v, err := q.read(ctx, t)
+		v, err := q.read(ctx, t, sampleRows)
 		if err != nil {
 			return err
 		}
 		d = task.Demand{Queue: t.Ref, SampleID: r.SampleID, SampledAt: t.At, ValidUntil: t.At.Add(q.valid), Included: task.UsageBySession{}}
-		group := func(r protocol.Route) *task.GroupDemand {
-			for i := range d.Groups {
-				if d.Groups[i].Route == r {
-					return &d.Groups[i]
-				}
-			}
-			d.Groups = append(d.Groups, task.GroupDemand{Route: r})
-			return &d.Groups[len(d.Groups)-1]
-		}
-		for _, j := range v.ready {
-			g := group(j.Route)
-			since := j.ReadyAt
-			if j.RetryAt.After(since) {
-				since = j.RetryAt
-			}
-			if since.IsZero() {
-				since = t.At
-			}
-			if g.Ready == 0 || since.Before(g.OldestReadyAt) {
-				g.OldestReadyAt = since
-			}
-			g.Ready++
-		}
 		for _, a := range v.active {
-			group(a.Execution.Route).InFlight++
+			v.group(a.Execution.Route).InFlight++
 		}
+		d.Groups = v.groups
 		used := v.usage()
 		for _, set := range [][]protocol.Session{r.Members, r.Finishing} {
 			for _, s := range set {
@@ -108,7 +85,7 @@ func (q *queue) Sample(ctx context.Context, r task.SampleRequest) (d task.Demand
 
 func (q *queue) UnfinishedTypes(ctx context.Context, ref protocol.QueueRef) (types []protocol.TaskType, err error) {
 	_, err = q.run(ctx, ref, false, func(ctx context.Context, t *txqueue.Tx) error {
-		v, err := q.read(ctx, t)
+		v, err := q.read(ctx, t, typeRows)
 		types = v.types
 		return err
 	})
@@ -121,7 +98,7 @@ func (q *queue) ApplyAdmission(ctx context.Context, r task.AdmissionRequest) (re
 		return receipt, errInvalid
 	}
 	_, err = q.run(ctx, a.Queue, true, func(ctx context.Context, t *txqueue.Tx) error {
-		v, err := q.read(ctx, t)
+		v, err := q.read(ctx, t, reviewRows)
 		if err != nil {
 			return err
 		}

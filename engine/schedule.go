@@ -154,12 +154,12 @@ func (p *pool) install(ctx context.Context, a task.Allocation, conditions []task
 func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
 	a := task.Allocation{Queue: p.config.Routing.Queue, SpotQuota: d.SpotQuota, RouteQuotas: d.RouteQuotas, ID: p.allocation.ID}
 	if p.deps.Queue.UsesRetryPlan {
-		retry := p.config.Retry
-		a.RetryDelays = []time.Duration{}
-		delay := retry.InitialBackoff
-		for i := 1; i < retry.MaxAttempts; i++ {
-			a.RetryDelays = append(a.RetryDelays, delay)
-			delay += min(delay, retry.MaxBackoff-delay)
+		a.RetryDelays = retryDelays(p.config.Retry)
+		if len(p.config.RetryByCode) > 0 {
+			a.RetryByCode = map[string][]time.Duration{}
+			for code, r := range p.config.RetryByCode {
+				a.RetryByCode[code] = retryDelays(r)
+			}
 		}
 	}
 	// 回执丢失时，队列可能已安装上次提议。新一轮不能给同一版本换内容，
@@ -276,4 +276,14 @@ func (p *pool) schedule(ctx context.Context) error {
 		return p.commit(ctx, state.Change{Scaling: &h})
 	}
 	return nil
+}
+
+func retryDelays(r RetryPolicy) []time.Duration {
+	delays := make([]time.Duration, 0, max(0, r.MaxAttempts-1))
+	delay := r.InitialBackoff
+	for i := 1; i < r.MaxAttempts; i++ {
+		delays = append(delays, delay)
+		delay += min(delay, r.MaxBackoff-delay)
+	}
+	return delays
 }

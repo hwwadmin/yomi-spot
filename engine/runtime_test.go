@@ -136,6 +136,15 @@ func TestRetirementWaitsForBorrower(t *testing.T) {
 			t.Fatal(err)
 		}
 		<-old.started
+		// 已被阻塞的维护不会占住其他池的注册表查找。
+		other := key
+		other.Name = "other"
+		probe, finish := context.WithTimeout(ctx, time.Second)
+		_, err := e.Inspect(probe, other)
+		finish()
+		if err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("another pool blocked", err)
+		}
 		retired := make(chan engine.Retirement, 1)
 		go func() {
 			r, err := e.ApplyPool(ctx, config(), engine.PoolDependencies{})

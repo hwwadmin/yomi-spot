@@ -9,6 +9,9 @@ import (
 	"github.com/hwwadmin/yomi-spot/task"
 )
 
+// ReturnForCapacity 仅在执行器内部流转，绝不提交给任务源。
+const ReturnForCapacity task.Outcome = "return_for_capacity"
+
 func (e *Executor) operation() (context.Context, context.CancelFunc) {
 	e.mu.Lock()
 	timeout := e.limits.CommitTimeout
@@ -153,6 +156,13 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 		done = task.Completion{Execution: x, Outcome: task.Canceled}
 	} else if expired(x.Deadline) {
 		done = task.Completion{Execution: x, Outcome: task.Failed, Cause: task.DeadlineExceeded}
+	} else if done.Outcome == ReturnForCapacity {
+		e.mu.Lock()
+		e.blocked = true
+		e.stopClaimsLocked()
+		e.mu.Unlock()
+		e.release(j, x)
+		return
 	}
 	e.commit(j, done)
 }

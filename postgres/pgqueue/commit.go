@@ -50,8 +50,12 @@ func decideResult(j txqueue.Job, c task.Completion, now time.Time) TableResult[[
 		}
 	case c.Outcome == task.Retryable || c.Outcome == task.Failed:
 		r.FailureCount++
-		if c.Outcome == task.Retryable && j.FailureCount < len(j.RetryDelays) {
-			r.RetryAt = now.Add(j.RetryDelays[j.FailureCount])
+		delays := j.RetryDelays
+		if custom, ok := j.RetryByCode[c.ReasonCode]; ok {
+			delays = custom
+		}
+		if c.Outcome == task.Retryable && j.FailureCount < len(delays) {
+			r.RetryAt = now.Add(delays[j.FailureCount])
 			if !j.Deadline.IsZero() && !r.RetryAt.Before(j.Deadline) {
 				r.Outcome, r.Cause, r.RetryAt = task.Failed, task.DeadlineExceeded, time.Time{}
 			}
@@ -117,7 +121,10 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 		}
 		r := decideResult(j, c, t.At)
 		w := Written
-		if e.q.table != nil {
+		if e.q.table != nil && j.Cancel {
+			// 取消事务已经由宿主写入领域状态，不再调用 Finish 覆盖新版本。
+			w = RowCanceled
+		} else if e.q.table != nil {
 			m := e.q.mappings[j.Route.Type]
 			if m.Finish == nil {
 				return errInvalid

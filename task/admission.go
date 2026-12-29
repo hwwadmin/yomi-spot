@@ -72,6 +72,7 @@ type AdmissionReceipt struct {
 // 后续换机、执行权恢复或池换版均不重置。原始策略配置不进入任务库。
 type Allocation struct {
 	RetryDelays []time.Duration
+	RetryByCode map[string][]time.Duration
 	Queue       protocol.QueueRef
 	ID          protocol.AllocationID
 	SpotQuota   int

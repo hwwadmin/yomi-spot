@@ -9,8 +9,8 @@
 | 角色 | [标准队列](../postgres/pgqueue/roles.go) | [已有业务表](../postgres/pgqueue/table.go) |
 | --- | --- | --- |
 | 提交端 | `pgqueue.OpenProducer[I,O]` 一次取得类型化客户端。直接提交、查询、等待或取消 | 沿用原生产事务、业务去重与查询入口，不向标准队列重复投递 |
-| 常驻服务 | `pgqueue.OpenScheduler` 只需连接绑定 | `pgqueue.OpenTableScheduler` 接收连接、表定义和各类型的过期写入绑定。复用 `Finish`，无需加载输入和处理器 |
-| Worker | `pgqueue.OpenWorker` 提供执行端，宿主用 `worker.Bind` 绑定处理器 | [`tableworker.Bind`](../postgres/pgqueue/tableworker/open.go) 一次绑定映射和处理器，`tableworker.Open` 返回包含处理器的任务源 |
+| 常驻服务 | `pgqueue.OpenScheduler` 只需连接绑定 | 单类型用 `pgqueue.OpenMappedScheduler`，自动复用映射中的 `Finish`。多类型用 `pgqueue.OpenTableScheduler` |
+| Worker | `pgqueue.OpenWorker` 提供执行端，宿主用 `worker.Bind` 绑定处理器 | 单类型可直接用 [tableworker.OpenSingle](../postgres/pgqueue/tableworker/open.go)。需要工作目录、单独时限、错误分类或多类型时选择 `Bind` 和 `Open` |
 | 业务交付 | 声明、处理函数和业务提交，无队列回调 | 一份共享 `List`，每种映射一组 `Load` 和 `Finish`。处理函数独立复用 |
 
 ### 项目首次装配
@@ -46,7 +46,9 @@
 | `Mapping.Load` | 用借入的短事务锁定并复核原行，返回类型化输入和 `LoadStatus` | 行变化时重选，永久无效时复用 `Finish`，成功授予执行权并提交后才调用处理器 |
 | `Mapping.Finish` | 按原行及版本写入摘要、大小和业务状态，返回 `WriteResult` | 查原决定，核实执行权或未执行终结条件，在同一事务中记录决定、退避或终态并释放占用 |
 
-**两个进程共用同一份映射定义。** 将声明、`Load`、`Finish` 放入 `pgqueue.Mapping[I,O]`。常驻服务用 `pgqueue.BindFinalizer` 提取类型和 `Finish`，每个池内任务类型都必须覆盖。控制端可省略 `Load`，无需导入业务 Worker 包。Worker 端把同一映射和 `worker.Handler[I,O]` 交给 `tableworker.Bind`。同一对泛型参数贯穿读取、执行和写回，绑定完成后再组合多种任务。Worker 仅需绑定自己支持的类型。
+**两个进程共用同一份映射定义。** 使用 `pgqueue.Mapping[I,O]` 描述任务。单类型的 `OpenMappedScheduler` 只使用类型和 `Finish`，控制进程可省略 `Load`。`OpenSingle` 接收同一映射和处理器，返回值直接放入 `worker.Bindings.Tasks`。不要重复传入 `Handlers`。
+
+多类型用 `pgqueue.BindFinalizer` 给每个类型绑定过期写回，再交给 `OpenTableScheduler`。当整个池都没有截止时间时，可直接用不带终结绑定的 `OpenTableScheduler`。此模式下控制端发现非空 `deadline` 会拒绝该组候选。
 
 **权限变化。** 常驻服务没有在线 Worker 时也要终结过期任务，因此数据库账号须能执行 `Finish` 中的过期分支。该分支不接触处理器和业务输出。两端均须在 SDK 借出的同一事务中完成条件写入，不得自行提交、回滚、保留句柄或直接发送外部通知。回滚后回调可能重入，已提交的决定直接重放。
 
@@ -58,6 +60,7 @@
 | `type_name`、`input_version`、`output_version` | 多路由必需，关联完整类型。单路由由 SDK 补齐 |
 | `priority`、`ready_at`、`deadline` | 整数优先级默认 0，带时区的就绪和截止时间默认立即可领、无截止 |
 | `eligible`、`dedup_key` | 前者为业务依赖是否就绪，省略时为真，不接受空值。后者为可选业务键 |
+| `weight` | 正整数，默认 1。影响需求估算，不改变任务顺序、单次占槽数和实际可领条数 |
 
 SDK 按优先级降序、就绪时间升序、ID 文本字节序升序分页。分页和时间过滤由同一次读取统一控制，不能根据第一批过滤后的空集推断零需求。只读采样和试算不调用 `Load` 或 `Finish`。缩减任务版本时，只有能核实全部未终结类型才能提供兼容性证据。
 
@@ -91,6 +94,25 @@ SDK 按优先级降序、就绪时间升序、ID 文本字节序升序分页。�
 - SDK 在整池授权里发布已经计算的 [`RetryDelays`](../task/admission.go)。两种 PostgreSQL 入口均启用 `UsesRetryPlan`，单来源也需先安装授权。缺少安排时拒绝新增领取，非 nil 的空切片表示不重试。严格混合池还执行常驻优先。
 - 两条路径都在首次成功授予执行权时固定重试安排及其来源版本，后续领取仍核对当时有效的最新授权。池策略更新须换版，新安排仅影响此后首次取得执行权的任务。重领、换机、常驻和竞价版本不同均沿用原决定。提交端和 Worker 没有覆盖入口。
 - 默认策略下，连续可重试失败的前两次分别退避 1 秒、2 秒，第三次 `HandlerOutcome` 仍为 `Retryable`，`Outcome` 为 `Failed`。只有已提交的业务失败计入 `FailureCount`。`Attempts` 统计实际授予的尝试，失租会增加尝试数，不消耗失败预算。业务截止优先于再次重试。
+
+池可用 `RetryByCode` 为可公开的错误码指定不同的最大尝试次数和退避时间。未命中时使用 `Retry`。同一轮的累计失败次数在不同错误码间共享，首次授予执行权时冻结计划，更新池配置不会改变在途任务的预算。本机资源不足应归还任务，不走业务失败重试。
+
+### 已有表的取消、重跑与进度
+
+[TableManager](../postgres/pgqueue/manager.go) 按实际队列范围绑定。业务方仍用原表判断任务是否存在和业务结果。`Inspect` 返回执行状态、当前轮次、持有者和进度，未产生 SDK 记录时 `Recorded=false`，初始轮次为 1。`History` 按尝试序号倒序翻页，不暴露执行凭据。升级前的历史尝试可能缺少起止时间，新增序号不能还原旧数据的真实先后。
+
+1. 在开始领域更新的同库事务内，先调用 `CancelTx` 并传入任务 ID 和预期轮次，再按业务行版本写入取消状态。业务条件不满足时回滚整笔事务。提交后 SDK 阻止领取并通知在途处理器。取消由该事务落业务状态，迟到提交不会再调用 `Finish` 覆盖它。
+2. 在途尝试归还、完成撤销或失租回收后，才允许重跑。业务方先调用 `RetryTx`，再在同一事务中更新原行版本、清理旧结果引用并恢复可领状态。仅允许失败或已取消的轮次，重复操作及旧轮次请求返回 `ErrConflict`。提交失败须重新查证后再决定是否重试。
+3. 人工重跑使用相同的 `TaskID`，`Row.Round` 加一，进度、失败次数和退避计划重新计算。自动重试保持同一轮次。成功后如需以新输入重新计算，提交新的逻辑任务。
+4. 处理器可以通过 `worker.ExecutionContext` 读取工作目录和 `Report`，并响应上下文取消。外部文件按尝试隔离，业务只在有效的 `Finish` 事务中发布引用。未被引用的文件按业务保留策略清理。
+
+[事务测试](../postgres/integration/manager_test.go)覆盖取消与重跑回滚、旧提交和翻页。[长任务测试](../postgres/integration/artifacts_test.go)覆盖在途取消、等待续期和多产物提交。
+
+### 运行成本与保留范围
+
+采样逐页汇总，授权复核按连续路由段传递计数，实际领取保留有序候选。占用和撤销按会话索引查询。常规空领退避由 40 毫秒递增到最多 800 毫秒，有常驻预留时进一步缩短。每轮维护最多清理一个批次已过有效期至少 24 小时的未领到决定。缺少有效期的查证记录、已领取记录、任务终态和历史尝试均保留。
+
+同池写事务仍经过同一控制行，候选查询仍需完整遍历未终结记录。高积压项目可用[采样基准](../postgres/integration/sample_bench_test.go)验证实际查询成本。迁移 004 需在新版本开始处理请求前由宿主执行。
 
 ### 旧接口迁移对照
 

@@ -31,10 +31,12 @@ type Timing struct {
 	LeaseDuration       time.Duration
 	RenewInterval       time.Duration
 	HeartbeatTimeout    time.Duration
-	PermitDuration      time.Duration
-	CommandTimeout      time.Duration
-	OperationTimeout    time.Duration
-	ShutdownTimeout     time.Duration
+	// OfflineGrace 从首次确认失联起算，缺省取心跳超时与许可周期中的较大值。
+	OfflineGrace     time.Duration
+	PermitDuration   time.Duration
+	CommandTimeout   time.Duration
+	OperationTimeout time.Duration
+	ShutdownTimeout  time.Duration
 }
 
 // ScalingPolicy 仅在启用竞价时需要。MaxSpotNodes 必须为正，计入所有未确认释放的占位。

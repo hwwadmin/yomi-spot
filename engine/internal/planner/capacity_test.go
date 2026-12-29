@@ -250,3 +250,14 @@ func TestHomogeneousFormula(t *testing.T) {
 		}
 	}
 }
+
+func TestWeightedDemand(t *testing.T) {
+	in := input(6)
+	in.BacklogPerSlot = 5
+	for weight, want := range map[int64]int{0: 2, 10: 2, 14: 3, 90: 6} {
+		in.Demand.Groups[0].ReadyWeight = weight
+		if d := (Default{}).Plan(in); d.MissingSlots != want {
+			t.Fatal(weight, d)
+		}
+	}
+}

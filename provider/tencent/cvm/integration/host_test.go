@@ -114,7 +114,7 @@ func (h *host) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var d protocol.Departure
 		if dec.Decode(&d) == nil && d.Session == h.session {
 			err = h.control.Leave(ctx, actor, d)
-			out = true
+			out = struct{}{}
 		}
 	}
 	if err != nil {

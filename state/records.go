@@ -47,6 +47,7 @@ type Session struct {
 	ID                protocol.Session
 	Build             protocol.Build
 	Phase             protocol.Phase
+	RequestedIntent   protocol.Intent // 显式管理命令，接管恢复时保留停领要求。
 	HeartbeatSequence uint64
 	LastHeartbeatAt   time.Time
 	PermitExpiresAt   time.Time
@@ -56,6 +57,7 @@ type Session struct {
 	DrainVersion  uint64
 	Applied       protocol.Acknowledgement
 	Occupied      protocol.Occupancy
+	DepartedAt    time.Time // 正常离开后不再允许同一会话恢复，云端结束仍可补发失效通知。
 	InvalidatedAt time.Time
 }
 

@@ -161,10 +161,6 @@ func (db DB) once(ctx context.Context, q protocol.QueueRef, write bool, fn func(
 }
 
 func (t *Tx) SaveControl(ctx context.Context, install bool) error {
-	a, err := json.Marshal(t.Allocation)
-	if err != nil {
-		return err
-	}
 	r, err := json.Marshal(t.Reservations)
 	if err != nil {
 		return err
@@ -175,6 +171,10 @@ func (t *Tx) SaveControl(ctx context.Context, install bool) error {
 	}
 	if !install {
 		_, err = t.ExecContext(ctx, "UPDATE "+t.Schema+".control SET reservations=$2,progress=$3 WHERE pool=$1", t.Key, string(r), string(p))
+		return err
+	}
+	a, err := json.Marshal(t.Allocation)
+	if err != nil {
 		return err
 	}
 	_, err = t.ExecContext(ctx, "UPDATE "+t.Schema+".control SET allocation=$2,reservations=$3,progress=$4 WHERE pool=$1", t.Key, string(a), string(r), string(p))

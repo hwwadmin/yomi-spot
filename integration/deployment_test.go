@@ -20,7 +20,7 @@ import (
 	"github.com/hwwadmin/yomi-spot/worker"
 )
 
-func deployOne(t *testing.T, e engine.Engine, q *testkit.Queue, cfg engine.PoolConfig, cloud provider.Provider) (engine.NodeView, protocol.Build) {
+func deployOne(t *testing.T, e engine.Engine, q *testkit.Queue, cfg engine.PoolConfig, cloud provider.Provider, options ...func(*engine.PoolConfig, *engine.PoolDependencies)) (engine.NodeView, protocol.Build) {
 	t.Helper()
 	build := protocol.Build{DeploymentID: "test-v1", Version: "1", SHA256: strings.Repeat("a", 64), OS: "linux", Arch: "amd64"}
 	cfg.Spot = &engine.SpotConfig{
@@ -33,7 +33,11 @@ func deployOne(t *testing.T, e engine.Engine, q *testkit.Queue, cfg engine.PoolC
 	}
 	profile := provider.Profile{Scope: provider.Scope{Provider: "fake", Account: "local", Region: "r"}, Candidates: []provider.Candidate{
 		{Key: "small", Slots: 1, Zone: "zone", MachineType: "cpu", OS: "linux", Arch: "amd64", Bid: provider.Bid{Mode: provider.PlatformDefault}}}}
-	apply(t, e, cfg, engine.PoolDependencies{Queue: scheduler, Providers: []engine.ProviderBinding{{Profile: profile, Provider: cloud}}})
+	deps := engine.PoolDependencies{Queue: scheduler, Providers: []engine.ProviderBinding{{Profile: profile, Provider: cloud}}}
+	for _, opt := range options {
+		opt(&cfg, &deps)
+	}
+	apply(t, e, cfg, deps)
 	q.Submit([]byte("7"))
 	until(t, e, func(v engine.PoolView) bool { return len(v.Nodes) == 1 && v.Nodes[0].Instance != nil })
 	return view(t, e).Nodes[0], build

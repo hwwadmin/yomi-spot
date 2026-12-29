@@ -2,7 +2,7 @@
 
 **yomi-spot** 是面向竞价节点的 Go SDK。调度引擎嵌入接入方的常驻服务，统一调度节点和 Worker。业务方基于 SDK 提供的 Worker 骨架实现任务处理、参数配置与采集。
 
-**当前进度**　[第一期步骤 01–12](./docs/implementation-plan.md) 已完成。两种任务源已通过真实 PostgreSQL 回归。腾讯云 CVM 适配器、签名制品安装、独立 Worker 注册执行、模拟抢占与回收已通过离线验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机部署、平台抢占与释放仍待实测。
+**当前进度**　[实施计划](./docs/implementation-plan.md) 中 01–12 和接入优化 14–21 已有实现和测试。两种任务源使用真实 PostgreSQL 验证，腾讯云 CVM 使用离线平台、签名制品和独立 Worker 子进程验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机、平台抢占与释放仍待实测。
 
 ## SDK 形态
 
@@ -33,13 +33,21 @@
 第一期重点支持两种 PostgreSQL 接入方式。宿主按角色注入 `*sql.DB`，在 [`PoolConfig.Retry`](./engine/pool.go) 统一配置业务重试。SDK 负责领取事务、常驻优先、执行权、未执行任务的异常终结与结果查证。详见[任务源接入指南](./docs/task-sources.md)。
 
 - **[标准队列](./postgres/pgqueue/roles.go)** 一次绑定取得类型化客户端。支持普通提交、同库事务提交、查询、等待和取消，业务方无需实现队列回调。
-- **[已有业务表](./postgres/pgqueue/table.go)** 保留原生产入口。单种任务提供 `List`、`Load`、`Finish` 三个回调，执行端[一次绑定处理器和映射](./postgres/pgqueue/tableworker/binding.go)。控制端复用 `Finish` 处理过期工作。所有消费者须共享同库执行权。
+- **[已有业务表](./postgres/pgqueue/table.go)** 保留原生产入口。单种任务提供 `List`、`Load`、`Finish` 三个回调，常驻服务用 `pgqueue.OpenMappedScheduler`，执行端用 `tableworker.OpenSingle`。按需通过 [TableManager](./postgres/pgqueue/manager.go) 查询进度、取消、重跑和查看历史。所有消费者须共享同库执行权。
 - 已有其他可靠任务系统时，保留 [`TaskSource`](./task/source.go) 扩展，按需补充采样和授权能力。
 
 - **调度引擎**根据各池需求决定节点数量、部署版本和 Worker 的目标状态。
 - **Worker 骨架**依据目标状态控制接单、并发、取消、结果确认、排空和退出，按任务源能力管理续期。
 - **业务扩展**定义参数来源、业务依赖、处理器和自定义采集项。
 - **云平台适配器**封装各平台的竞价采购、实例查询、回收和中断通知。
+
+### 接入长任务
+
+[分批导出示例](./examples/artifacts/export.go)用一个处理器生成数据和汇总两份文件。[真实数据库用例](./postgres/integration/artifacts_test.go)展示已有表如何在同一事务中取消或重开任务，如何只引用成功提交的那一组产物。
+
+宿主可把 [controlhttp.Handler](./controlhttp/http.go) 挂到已有 HTTPS 服务，向 Worker 注入 `controlhttp.NewClient` 返回的客户端。镜像安装任务可调用 [deploy.Install](./deploy/install.go) 验签并安装。监听、身份认证、配置来源、挂载和服务启动由接入方控制。
+
+**升级前请显式执行 `pgqueue.Migrate`。** [迁移 004](./postgres/pgqueue/migrations/004_history.sql) 增加尝试序号、查询索引和空领记录清理时间。已有大表请先在副本验证迁移耗时和锁影响。
 
 ## 本地运行
 
@@ -85,7 +93,7 @@ PostgreSQL 和腾讯云 CVM 模块通过 `go.work` 引用尚未发布的核心�
 
 ## 设计文档
 
-- [第一期实施计划](./docs/implementation-plan.md) — 13 个实现步骤、首批测试用例和两种 PostgreSQL 入口的共同验收场景
+- [第一期实施计划](./docs/implementation-plan.md) — 基础实现、接入优化和回归用例
 - [Worker 骨架与业务接入指南](./docs/worker.md) — 从最小处理器到自有任务系统，按需选用扩展
 - [任务源接入与常驻优先分配](./docs/task-sources.md) — 标准队列、已有业务表和原生任务源扩展
 - [PostgreSQL 全流程审查与接口修订](./docs/postgres-task-lifecycle-review.md) — 异常终结、一次绑定、候选查询和池级重试

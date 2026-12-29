@@ -2,6 +2,7 @@ package task
 
 import (
 	"errors"
+	"maps"
 	"slices"
 	"time"
 
@@ -23,6 +24,10 @@ func BindReview(request AdmissionRequest, validUntil time.Time, window time.Dura
 		a.Capacity.Routes = slices.Clone(g.Allowance.Capacity.Routes)
 		a.Capacity.TypeLimits = slices.Clone(g.Allowance.Capacity.TypeLimits)
 		a.RouteQuotas = slices.Clone(g.Allowance.RouteQuotas)
+	}
+	next.RetryByCode = maps.Clone(next.RetryByCode)
+	for code, d := range next.RetryByCode {
+		next.RetryByCode[code] = slices.Clone(d)
 	}
 	next.RetryDelays = slices.Clone(next.RetryDelays)
 	next.RouteQuotas = slices.Clone(next.RouteQuotas)
@@ -80,7 +85,7 @@ func equalGrant(x, y Grant) bool {
 
 func validTransition(old, next Allocation) bool {
 	if old.ID == (protocol.AllocationID{}) {
-		if len(old.Grants)+len(old.Finishing)+len(old.RouteQuotas) != 0 || old.SpotQuota != 0 || old.RetryDelays != nil {
+		if len(old.Grants)+len(old.Finishing)+len(old.RouteQuotas) != 0 || old.SpotQuota != 0 || old.RetryDelays != nil || len(old.RetryByCode) > 0 {
 			return false
 		}
 	} else if !validAllocation(old) {
@@ -90,7 +95,7 @@ func validTransition(old, next Allocation) bool {
 		return false
 	}
 	if old.ID == next.ID {
-		return old.SpotQuota == next.SpotQuota && (old.RetryDelays == nil) == (next.RetryDelays == nil) && slices.Equal(old.RetryDelays, next.RetryDelays) &&
+		return old.SpotQuota == next.SpotQuota && (old.RetryDelays == nil) == (next.RetryDelays == nil) && slices.Equal(old.RetryDelays, next.RetryDelays) && maps.EqualFunc(old.RetryByCode, next.RetryByCode, slices.Equal[[]time.Duration]) &&
 			slices.Equal(old.RouteQuotas, next.RouteQuotas) && slices.Equal(old.Finishing, next.Finishing) && slices.EqualFunc(old.Grants, next.Grants, equalGrant)
 	}
 	for _, g := range next.Grants {
@@ -120,6 +125,16 @@ func validSession(q protocol.QueueRef, s protocol.Session) bool {
 func validAllocation(a Allocation) bool {
 	if a.ID.Epoch == 0 || a.ID.Revision == 0 || a.Queue.Scope == "" || a.Queue.Pool.Namespace == "" || a.Queue.Pool.Name == "" || a.SpotQuota < 0 {
 		return false
+	}
+	for code, delays := range a.RetryByCode {
+		if code == "" || delays == nil {
+			return false
+		}
+		for _, d := range delays {
+			if d < 0 {
+				return false
+			}
+		}
 	}
 	for _, d := range a.RetryDelays {
 		if d < 0 {

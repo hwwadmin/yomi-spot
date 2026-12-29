@@ -53,6 +53,8 @@ sha256sum "$out/worker-bin"
 }
 ```
 
+安装示例复用 [deploy.Install](../../../../deploy/install.go)。首次运行前保留受信的父目录 `/opt/yomi-smoke`，让安装器创建 `release` 子目录。服务从 `/opt/yomi-smoke/release/worker` 启动。重复启动会核对清单与制品，已有其他版本时拒绝覆盖。联调按每台新实例使用一个发布版本设计。
+
 ### 认证、网络与控制端
 
 接入方提供能为**新实例**签发客户端证书的通道。测试 CA 必须将客户端证书的唯一 DNS SAN 绑定到已验证的实例 ID，例如 `ins-xxxxxxxx`。控制端证书须覆盖 Worker 使用的主机名或 IP。两端均使用 PEM 文件和 TLS 1.3。镜像不能预埋共享客户私钥。控制端的 `Host.CA` 信任测试客户端签发者，节点的 `CA` 信任控制端签发者。

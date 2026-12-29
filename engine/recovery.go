@@ -63,6 +63,7 @@ func (p *pool) recordObservation(ctx context.Context, c state.Change) error {
 	}
 	if n.Phase == state.Ended {
 		delete(p.pending, n.Owner.NodeID)
+		delete(p.offline, n.Owner.NodeID)
 		id := protocol.WorkerID{Pool: n.Owner.Pool, ID: n.Owner.NodeID, Source: protocol.Spot}
 		if m := p.members[id]; m != nil {
 			m.intent = protocol.Stop
@@ -74,14 +75,30 @@ func (p *pool) recordObservation(ctx context.Context, c state.Change) error {
 
 func (p *pool) reconcile(ctx context.Context) error {
 	var pending error
+	budget := p.rolloutBudget()
 	for _, n := range p.snapshot.Nodes {
 		if n.Phase == state.Ended {
 			continue
 		}
 		// 在线进程在回收前单独验证。其余节点按原操作查证，包括重启时遗留的占位。
 		id := protocol.WorkerID{Pool: n.Owner.Pool, ID: n.Owner.NodeID, Source: protocol.Spot}
-		if m := p.members[id]; m != nil && m.alive(time.Now(), p.policy.HeartbeatTimeout) && n.Phase == state.Ready && n.AnomalyCode != "spot_interrupted" {
-			continue
+		if n.Phase == state.Ready && n.AnomalyCode != "spot_interrupted" {
+			m := p.members[id]
+			if m != nil && m.alive(time.Now(), p.policy.HeartbeatTimeout) {
+				delete(p.offline, id.ID)
+				if !p.paused {
+					if err := p.retire(ctx, n, m, &budget); err != nil {
+						pending = err
+					}
+				}
+				continue
+			}
+			if p.offline == nil {
+				p.offline = make(map[string]time.Time)
+			}
+			if p.offline[id.ID].IsZero() || m != nil && m.ReceivedAt.After(p.offline[id.ID]) {
+				p.offline[id.ID] = time.Now()
+			}
 		}
 		var op state.Operation
 		for _, o := range p.snapshot.Operations {
@@ -103,6 +120,13 @@ func (p *pool) reconcile(ctx context.Context) error {
 				}
 			}
 			if err = p.reapStartup(ctx, got, reason); err != nil {
+				pending = err
+			}
+			continue
+		}
+		if !p.paused && got.Phase == state.Ready && got.AnomalyCode != "spot_interrupted" && time.Since(p.offline[id.ID]) >= p.policy.OfflineGrace && p.unoccupied(ctx, id, true) {
+			got.AnomalyCode = "worker_offline"
+			if err := p.terminate(ctx, got); err != nil {
 				pending = err
 			}
 			continue

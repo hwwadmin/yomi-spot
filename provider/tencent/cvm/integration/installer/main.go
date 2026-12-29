@@ -43,7 +43,7 @@ func main() {
 	if err != nil || len(data) > 128 {
 		log.Fatal("invalid deployment ID")
 	}
-	if err = smoke.Install("/mnt/yomi-releases", "/opt/yomi-smoke", strings.TrimSpace(string(data)), pub); err != nil {
+	if err = smoke.Install("/mnt/yomi-releases", "/opt/yomi-smoke/release", strings.TrimSpace(string(data)), pub); err != nil {
 		log.Fatal("release installation failed")
 	}
 }

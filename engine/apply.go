@@ -4,11 +4,10 @@ import (
 	"context"
 	"maps"
 	"reflect"
-
-	"github.com/hwwadmin/yomi-spot/deploy"
 	"slices"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/deploy"
 	"github.com/hwwadmin/yomi-spot/engine/internal/session"
 	"github.com/hwwadmin/yomi-spot/internal/matching"
 	"github.com/hwwadmin/yomi-spot/protocol"
@@ -16,6 +15,27 @@ import (
 	"github.com/hwwadmin/yomi-spot/state"
 	"github.com/hwwadmin/yomi-spot/task"
 )
+
+func normalizeRetry(r *RetryPolicy) error {
+	if r.MaxAttempts < 0 || r.InitialBackoff < 0 || r.MaxBackoff < 0 {
+		return errPool
+	}
+
+	if r.MaxAttempts == 0 {
+		r.MaxAttempts = DefaultMaxAttempts
+	}
+	if r.InitialBackoff == 0 {
+		r.InitialBackoff = DefaultInitialBackoff
+	}
+	if r.MaxBackoff == 0 {
+		r.MaxBackoff = DefaultMaxBackoff
+	}
+	if r.InitialBackoff > r.MaxBackoff {
+		return errPool
+	}
+
+	return nil
+}
 
 func configure(c *PoolConfig, d *PoolDependencies, config Config) error {
 	t := config.Timing
@@ -85,21 +105,19 @@ func configure(c *PoolConfig, d *PoolDependencies, config Config) error {
 	if a.UsesRetryPlan && a.Admission == nil || !a.UsesRetryPlan && c.Retry != (RetryPolicy{}) {
 		return errPool
 	}
-	if c.Retry.MaxAttempts < 0 || c.Retry.InitialBackoff < 0 || c.Retry.MaxBackoff < 0 {
+	if !a.UsesRetryPlan && len(c.RetryByCode) > 0 {
 		return errPool
 	}
 	if a.UsesRetryPlan {
-		if c.Retry.MaxAttempts == 0 {
-			c.Retry.MaxAttempts = DefaultMaxAttempts
+		if err := normalizeRetry(&c.Retry); err != nil {
+			return err
 		}
-		if c.Retry.InitialBackoff == 0 {
-			c.Retry.InitialBackoff = DefaultInitialBackoff
-		}
-		if c.Retry.MaxBackoff == 0 {
-			c.Retry.MaxBackoff = DefaultMaxBackoff
-		}
-		if c.Retry.InitialBackoff > c.Retry.MaxBackoff {
-			return errPool
+		c.RetryByCode = maps.Clone(c.RetryByCode)
+		for code, r := range c.RetryByCode {
+			if code == "" || normalizeRetry(&r) != nil {
+				return errPool
+			}
+			c.RetryByCode[code] = r
 		}
 	}
 	if c.Spot != nil {
@@ -155,12 +173,12 @@ func configure(c *PoolConfig, d *PoolDependencies, config Config) error {
 
 func (e *runtime) ApplyPool(ctx context.Context, c PoolConfig, d PoolDependencies) (Retirement, error) {
 	var result Retirement
-	err := e.call(ctx, func() error {
+	err := e.onPool(ctx, c.Routing.Queue.Pool, true, func(l *poolLoop) error {
 		if err := configure(&c, &d, e.config); err != nil {
 			return err
 		}
 		q := c.Routing.Queue
-		p := e.pools[q.Pool]
+		p := l.current
 		if p == nil {
 			lease, err := e.store.Acquire(ctx, q.Pool, e.config.ControllerID, e.config.Timing.LeaseDuration)
 			if err != nil {
@@ -242,7 +260,7 @@ func (e *runtime) ApplyPool(ctx context.Context, c PoolConfig, d PoolDependencie
 		p.config, p.deps = c, d
 		p.restoreCapacity()
 		p.nextReview = time.Time{}
-		e.pools[q.Pool] = p
+		l.current = p
 		retired := make(chan struct{})
 		close(retired)
 		result.Done = retired
@@ -252,7 +270,11 @@ func (e *runtime) ApplyPool(ctx context.Context, c PoolConfig, d PoolDependencie
 }
 
 func (e *runtime) RemovePool(ctx context.Context, id protocol.Pool) error {
-	return e.withPool(ctx, id, func(p *pool) error {
+	return e.onPool(ctx, id, false, func(l *poolLoop) error {
+		p := l.current
+		if p == nil || !time.Now().Before(p.lease.ExpiresAt) {
+			return errPool
+		}
 		for _, n := range p.snapshot.Notifications {
 			if n.DeliveredAt.IsZero() {
 				return errOwnership
@@ -269,7 +291,7 @@ func (e *runtime) RemovePool(ctx context.Context, id protocol.Pool) error {
 		if err := p.store.Release(ctx, p.lease); err != nil {
 			return errOwnership
 		}
-		delete(e.pools, id)
+		l.current = nil
 		return nil
 	})
 }

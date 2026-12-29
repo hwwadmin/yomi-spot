@@ -1,6 +1,6 @@
 # 竞价节点管理引擎第一期实施计划
 
-**步骤 01–12 已完成。** 两种任务源已通过真实 PostgreSQL 回归，腾讯云适配器和独立 Worker 已通过离线联调。步骤 13 的单台联调代码已就绪，尚无真实测试环境，付费验收待执行。
+**步骤 01–12 和 14–21 已实现。** 两种任务源使用真实 PostgreSQL 回归，腾讯云适配器和独立 Worker 使用离线平台联调。步骤 13 的单台联调代码已就绪，付费验收待执行。
 
 调度核心包括[路由匹配](../internal/matching/allocate.go)、[授权复核](../task/review.go)、[领取裁决](../task/decide.go)、[容量规划](../engine/internal/planner/plan.go)和[伸缩窗口与预算](../engine/scaling.go)。两种 PostgreSQL 入口通过[共享事务](../postgres/pgqueue/internal/txqueue/db.go)调用相同规则。
 
@@ -10,6 +10,7 @@
 | 二、两端运行 | 02 → 04、05，03–05 → 06 | 本地嵌入式引擎控制两类 Worker，能执行、停领、查证和排空 |
 | 三、一致性与恢复 | 07、08 可分别推进，08 → 09、10，07、09、10 和 06 汇合到 11 | 两种 PostgreSQL 入口通过同一组任务与故障验收 |
 | 四、腾讯云部署 | 12 → 13，联调复用 11 | 一台受管竞价实例可从创建走到业务执行和确认释放 |
+| 五、业务接入优化 | 14–21，与实机验收独立 | 控制端接管、竞价维护、长任务取消和重跑、跨池隔离、制品安装与资源不足恢复 |
 
 ## 一、调度试算
 
@@ -120,6 +121,31 @@
 
 单台用例使用测试宿主的内存队列和状态库。腾讯云 API、元数据和挂载目录在本地模拟，未观察到平台真实抢占或退还终态。
 
+## 五、业务接入优化
+
+| 步骤 | 已实现的范围 | 验证入口 |
+| --- | --- | --- |
+| 14 | 可挂载的 HTTPS 控制通道，接管前停止新领取，保留管理指令及在途执行，换代注册 | [接管](../integration/takeover_test.go)、[身份与请求边界](../controlhttp/http_test.go) |
+| 15 | 池内串行、跨池独立。失联宽限、队列占用核对、按寿命及部署版本排空 | [维护回收](../integration/retire_test.go)、[跨池隔离](../postgres/integration/isolation_test.go) |
+| 16 | 已有表的执行进度、撤销、状态与历史查询、同库事务重跑和旧轮次保护 | [执行管理](../postgres/integration/manager_test.go) |
+| 17 | 签名清单和制品校验，程序与清单一起安装，重复安装复核 | [安装器](../deploy/install_test.go)、[腾讯云离线子进程](../provider/tencent/cvm/integration/lifecycle_test.go) |
+| 18 | 本机资源不足归还、健康复查、按公开错误码冻结退避计划、加权需求 | [资源恢复](../integration/retire_test.go)、[候选与重试](../postgres/integration/manager_test.go)、[容量](../engine/internal/planner/capacity_test.go) |
+| 19 | 空领退避、按会话查询、未领取决定按批清理、候选按页汇总和路由分段 | [迁移 004](../postgres/pgqueue/migrations/004_history.sql)、[采样基准](../postgres/integration/sample_bench_test.go) |
+| 20 | 单类型用 `OpenMappedScheduler` 与 `OpenSingle`。不使用截止时间时可省略控制端终结绑定 | [装配](../postgres/integration/fixture_test.go)、[无截止时间](../postgres/integration/manager_test.go) |
+| 21 | 通用大批量导出，覆盖中断、同编号重跑、自动续期、进度、两份产物及一次最终写回 | [处理器](../examples/artifacts/export.go)、[全流程](../postgres/integration/artifacts_test.go) |
+
+### 采样基准
+
+Windows、Go 1.26.5、临时 PostgreSQL 16.15。用已有表入口查询 `task_id` 和 `version`，每个规模测 5 次。基线为本轮引入按页汇总前的实现，数据为 Go 基准的每次操作分配量，包含事务、读取和汇总，不含迁移和造数。
+
+| 候选条数 | 优化前 B/op | 优化后 B/op |
+| --- | --- | --- |
+| 0 | 18,641 | 20,214 |
+| 1,000 | 2,500,968 | 171,024 |
+| 10,000 | 32,700,440 | 1,363,323 |
+
+空表路径略增，万行采样分配量减少约 96%。实际领取仍要解析有序候选，同池写入仍按控制行串行。此处没有测量生产吞吐或进程峰值内存。
+
 ## 每批如何验收
 
 在仓库根目录执行。数据库用例需要将 `YOMI_SPOT_TEST_DSN` 设置为指向独立测试库的连接串，账号需能创建和删除自己的 schema、表、函数和触发器。未设置时数据库用例跳过，不能据此认定第三阶段通过。
@@ -131,6 +157,7 @@ go run ./examples/minimal
 go run ./examples/mixed
 go test -count=1 -v ./deploy ./provider/tencent/guest ./provider/tencent/cvm/...
 go test -count=1 -v ./postgres/integration
+go test -run '^$' -bench BenchmarkMappedSample -benchmem -benchtime=5x ./postgres/integration
 go test -count=1 ./... ./postgres/... ./provider/tencent/cvm/...
 go vet ./... ./postgres/... ./provider/tencent/cvm/...
 ```

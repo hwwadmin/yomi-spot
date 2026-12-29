@@ -36,7 +36,7 @@ func readSample(in Input) (sample, string) {
 	}
 	per := int64(max(1, in.BacklogPerSlot))
 	for _, g := range d.Groups {
-		if _, ok := flights[g.Route]; ok || !matching.ValidRoute(g.Route) || g.Ready < 0 || g.InFlight < 0 || g.InFlight > math.MaxInt || g.OldestReadyAt.After(in.At) {
+		if _, ok := flights[g.Route]; ok || !matching.ValidRoute(g.Route) || g.Ready < 0 || g.ReadyWeight < 0 || (g.ReadyWeight > 0 && (g.Ready == 0 || g.ReadyWeight < g.Ready)) || g.InFlight < 0 || g.InFlight > math.MaxInt || g.OldestReadyAt.After(in.At) {
 			return sample{}, "invalid_group"
 		}
 		flights[g.Route] = int(g.InFlight)
@@ -47,7 +47,7 @@ func readSample(in Input) (sample, string) {
 			}
 			n = *g.TargetSlots
 		} else if g.Ready > 0 {
-			extra := 1 + (g.Ready-1)/per
+			extra := min(g.Ready, 1+(max(g.Ready, g.ReadyWeight)-1)/per)
 			if extra > int64(math.MaxInt-n) {
 				return sample{}, "demand_overflow"
 			}

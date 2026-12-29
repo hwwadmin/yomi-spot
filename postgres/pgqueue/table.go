@@ -17,7 +17,7 @@ type Table struct {
 }
 
 // CandidateQuery 是可信业务代码提供的单条只读参数化查询，参数由 SDK 绑定。
-// task_id、version 为非空文本。可选 priority 为整数，ready_at、deadline 为带时区的时间，
+// task_id、version 为非空文本。可选 priority 为整数，weight 为正整数（默认 1，仅用于估算需求），ready_at、deadline 为带时区的时间，
 // dedup_key 为文本，eligible 为布尔值。SQL 使用从 $1 开始的占位符，值放 Args。
 // 多路由另提供 type_name、input_version、output_version。缺少必需列或路由不明时拒绝。
 // 按队列隔离，包含延迟、退避和已过截止时间但未终结的工作。eligible 只描述业务依赖，
@@ -34,6 +34,8 @@ type CandidateQuery struct {
 // SDK 按 Priority 降序、ReadyAt 升序、TaskID 文本字节序升序取下一页。
 // 省略优先级按零处理，零就绪时间表示立即可领，零截止时间表示不限时。
 type Row struct {
+	Weight   int64
+	Round    uint64 // 首轮为 1，人工重跑递增，自动重试不变。
 	Queue    protocol.QueueRef
 	TaskID   string
 	Version  string
@@ -45,7 +47,7 @@ type Row struct {
 }
 
 // Mapping 在同一处声明类型、输入加载和结果写入。控制端仅使用 Definition 和 Finish。
-// 执行端通过 tableworker.BindFunc 同时绑定 Mapping 和相同输入输出类型的业务处理器。
+// 执行端通过 tableworker.Bind 同时绑定 Mapping 和相同输入输出类型的业务处理器。
 // Load 锁定并复核原行。两个回调只借用本次短事务，不提交或保留句柄，不产生外部副作用。
 // error 表示本次事务须回滚，不转成永久拒绝。回滚后可重入，已有提交决定时不重复写入。
 type Mapping[I, O any] struct {
@@ -92,6 +94,8 @@ const (
 )
 
 // BindFinalizerFunc 只提取映射的类型和 Finish，不要求控制进程装配 Load 或处理器。
+//
+// Deprecated: 新接入直接调用 BindFinalizer。
 type BindFinalizerFunc[I, O any] func(Mapping[I, O]) (Finalizer, error)
 
 // Finalizer 是 SDK 生成的控制端过期写入绑定。控制端没有业务输出，也不运行处理器。
@@ -100,11 +104,15 @@ type Finalizer struct {
 	expire func(ctx context.Context, tx *sql.Tx, row Row, failureCount int) (WriteResult, error)
 }
 
-// OpenTableSchedulerFunc 要求覆盖全部路由类型的 Finish，拒绝缺失、重复和空绑定。
+// OpenTableSchedulerFunc 有截止时间时要求覆盖全部路由类型的 Finish，拒绝缺失、重复和空绑定。
 // 提供授权、重试安排、采样、占用、恢复和维护。即使无 Worker 也可在同库事务内
 // 终结过期工作。采样始终只读。仅在确实覆盖全部未终结类型时提供 Compatibility。
-type OpenTableSchedulerFunc func(context.Context, Binding, Table, Finalizer, ...Finalizer) (task.Scheduler, error)
+//
+// Deprecated: 新接入直接调用 OpenTableScheduler。
+type OpenTableSchedulerFunc func(context.Context, Binding, Table, ...Finalizer) (task.Scheduler, error)
 
 // ActiveAttemptFunc 供需要展示处理中状态的项目只读查询。只返回有效尝试的非鉴权 ID。
 // 无持有者不等于已完成，终态以业务表为准。查询失败不能视为空闲。
+//
+// Deprecated: 新接入直接调用 ActiveAttempt。
 type ActiveAttemptFunc func(context.Context, Binding, task.Reference) (attemptID string, active bool, err error)

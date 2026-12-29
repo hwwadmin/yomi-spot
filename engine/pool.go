@@ -17,6 +17,8 @@ type PoolConfig struct {
 	Spot      *SpotConfig
 	Claims    ClaimPolicy
 	Retry     RetryPolicy
+	// RetryByCode 按可公开的业务错误码选择退避计划，累计失败次数仍按任务轮次计算。
+	RetryByCode map[string]RetryPolicy
 }
 
 // RetryPolicy 由常驻服务在池级配置。仅适用于支持 SDK 重试安排的队列。

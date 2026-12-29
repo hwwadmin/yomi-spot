@@ -127,7 +127,7 @@ func bindings(t *testing.T, dir string) (hostTLS, smoke.NodeConfig) {
 }
 
 func TestOfflineSingleSpot(t *testing.T) {
-	src, dest := t.TempDir(), t.TempDir()
+	src, dest := t.TempDir(), filepath.Join(t.TempDir(), "release")
 	server, node := bindings(t, t.TempDir())
 	scope := provider.Scope{Provider: cvm.Name, Account: "12345", Region: "ap-shanghai"}
 	h := newHost(scope)

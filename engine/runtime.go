@@ -18,7 +18,7 @@ var (
 	errOwnership = errors.New("unverified pool or node ownership")
 )
 
-// New 创建一次 Run 的引擎。所有变更串行执行，调用返回后不再引用上一版依赖。
+// New 创建一次 Run 的引擎。同一池的变更串行执行，不同池分别调度，调用返回后不再引用上一版依赖。
 func New() Engine {
 	return &runtime{calls: make(chan func()), done: make(chan struct{}), start: make(chan struct{}, 1)}
 }
@@ -28,26 +28,34 @@ type runtime struct {
 	done, start chan struct{}
 	config      Config
 	store       state.Store
-	pools       map[protocol.Pool]*pool
+	pools       map[protocol.Pool]*poolLoop
+	runCtx      context.Context
+}
+
+type poolLoop struct {
+	current *pool
+	calls   chan func()
+	done    chan struct{}
 }
 
 type pool struct {
-	config                      PoolConfig
-	deps                        PoolDependencies
-	store                       state.Store
-	lease                       state.Lease
-	snapshot                    state.Snapshot
-	members                     map[protocol.WorkerID]*member
-	boots                       map[protocol.WorkerID]map[string]bool
-	pending                     map[string]protocol.Capacity
-	allocation                  task.Allocation
-	proposedRevision            uint64 // 包括已尝试发布但尚未查明的版本。
-	policy                      Timing
-	versions                    protocol.Versions
-	paused                      bool
-	nextMaintenance, nextReview time.Time
-	blockers                    []string
-	estimate                    *Estimate
+	config                                 PoolConfig
+	deps                                   PoolDependencies
+	store                                  state.Store
+	lease                                  state.Lease
+	snapshot                               state.Snapshot
+	members                                map[protocol.WorkerID]*member
+	boots                                  map[protocol.WorkerID]map[string]bool
+	pending                                map[string]protocol.Capacity
+	allocation                             task.Allocation
+	proposedRevision                       uint64 // 包括已尝试发布但尚未查明的版本。
+	policy                                 Timing
+	versions                               protocol.Versions
+	paused                                 bool
+	nextMaintenance, nextReview, nextRenew time.Time
+	offline                                map[string]time.Time
+	blockers                               []string
+	estimate                               *Estimate
 }
 
 type member struct {
@@ -61,14 +69,14 @@ type member struct {
 	idleSince         time.Time
 }
 
-func (e *runtime) call(ctx context.Context, fn func() error) error {
+func dispatch(ctx context.Context, done <-chan struct{}, calls chan<- func(), fn func() error) error {
 	finished := make(chan error, 1)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-e.done:
+	case <-done:
 		return errClosed
-	case e.calls <- func() {
+	case calls <- func() {
 		if ctx.Err() != nil {
 			finished <- ctx.Err()
 		} else {
@@ -80,9 +88,49 @@ func (e *runtime) call(ctx context.Context, fn func() error) error {
 	}
 }
 
+// 注册表只负责分发，不在持有注册表时访问云端、数据库或调用宿主。
+func (e *runtime) onPool(ctx context.Context, id protocol.Pool, create bool, fn func(*poolLoop) error) error {
+	var l *poolLoop
+	err := dispatch(ctx, e.done, e.calls, func() error {
+		l = e.pools[id]
+		if l != nil {
+			select {
+			case <-l.done:
+				delete(e.pools, id)
+				l = nil
+			default:
+			}
+		}
+		if l == nil {
+			if !create {
+				return errPool
+			}
+			l = &poolLoop{calls: make(chan func()), done: make(chan struct{})}
+			e.pools[id] = l
+			go func(l *poolLoop) {
+				l.run(e.runCtx, e.config)
+				// 失败的首次装配和已移除的池不长期占用注册表。
+				select {
+				case <-e.done:
+				case e.calls <- func() {
+					if e.pools[id] == l {
+						delete(e.pools, id)
+					}
+				}:
+				}
+			}(l)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return dispatch(ctx, l.done, l.calls, func() error { return fn(l) })
+}
+
 func (e *runtime) withPool(ctx context.Context, id protocol.Pool, fn func(*pool) error) error {
-	return e.call(ctx, func() error {
-		p := e.pools[id]
+	return e.onPool(ctx, id, false, func(l *poolLoop) error {
+		p := l.current
 		if p == nil || !time.Now().Before(p.lease.ExpiresAt) {
 			return errPool
 		}
@@ -93,7 +141,7 @@ func (e *runtime) withPool(ctx context.Context, id protocol.Pool, fn func(*pool)
 func defaults(c *Config) error {
 	t := &c.Timing
 	if c.ControllerID == "" || c.MaintenanceBatch < 0 || t.ReconcileInterval < 0 || t.MaintenanceInterval < 0 || t.LeaseDuration < 0 || t.RenewInterval < 0 ||
-		t.HeartbeatTimeout < 0 || t.PermitDuration < 0 || t.CommandTimeout < 0 || t.OperationTimeout < 0 || t.ShutdownTimeout < 0 {
+		t.OfflineGrace < 0 || t.HeartbeatTimeout < 0 || t.PermitDuration < 0 || t.CommandTimeout < 0 || t.OperationTimeout < 0 || t.ShutdownTimeout < 0 {
 		return errPool
 	}
 	if c.Versions == (protocol.Versions{}) {
@@ -119,6 +167,12 @@ func defaults(c *Config) error {
 	}
 	if t.PermitDuration == 0 {
 		t.PermitDuration = DefaultPermitDuration
+	}
+	if t.OfflineGrace == 0 {
+		t.OfflineGrace = max(t.HeartbeatTimeout, t.PermitDuration)
+	}
+	if t.OfflineGrace < t.PermitDuration {
+		return errPool
 	}
 	if t.OperationTimeout == 0 {
 		t.OperationTimeout = 5 * time.Second
@@ -146,26 +200,34 @@ func (e *runtime) Run(ctx context.Context, c Config, deps Dependencies) error {
 		return errPool
 	}
 	e.config, e.store = c, deps.Store
-	e.pools = make(map[protocol.Pool]*pool)
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.Timing.ShutdownTimeout)
-		defer cancel()
-		for _, p := range e.pools {
-			_ = p.store.Release(cleanup, p.lease)
+	e.pools = make(map[protocol.Pool]*poolLoop)
+	e.runCtx = ctx
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+		case fn := <-e.calls:
+			fn()
 		}
-		e.pools = nil
-		e.store = nil
-	}()
-	tick := time.NewTimer(0)
+	}
+	for _, l := range e.pools {
+		<-l.done
+	}
+	e.pools = nil
+	e.store = nil
+	return ctx.Err()
+}
+
+func (l *poolLoop) run(ctx context.Context, c Config) {
+	defer close(l.done)
+	tick := time.NewTimer(c.Timing.LeaseDuration)
 	defer tick.Stop()
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case fn := <-e.calls:
+		case fn := <-l.calls:
 			fn()
 		case <-tick.C:
-			for _, p := range e.pools {
+			if p := l.current; p != nil {
 				call, cancel := context.WithTimeout(ctx, c.Timing.OperationTimeout)
 				if err := p.cycle(call, c); err != nil {
 					p.blockers = []string{err.Error()}
@@ -173,14 +235,18 @@ func (e *runtime) Run(ctx context.Context, c Config, deps Dependencies) error {
 				cancel()
 			}
 		}
-		period := min(c.Timing.ReconcileInterval, c.Timing.MaintenanceInterval, c.Timing.RenewInterval)
-		for _, p := range e.pools {
-			period = min(period, time.Until(p.nextReview), time.Until(p.nextMaintenance))
+		p := l.current
+		if p == nil {
+			return
 		}
-		// 高频心跳不能反复推迟已到期的调度周期。
+		period := min(time.Until(p.nextReview), time.Until(p.nextMaintenance), time.Until(p.nextRenew))
 		tick.Reset(max(0, period))
 	}
-	return ctx.Err()
+	if p := l.current; p != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.Timing.ShutdownTimeout)
+		defer cancel()
+		_ = p.store.Release(cleanup, p.lease)
+	}
 }
 
 func (p *pool) commit(ctx context.Context, change state.Change) error {
@@ -201,14 +267,17 @@ func (p *pool) cycle(ctx context.Context, c Config) error {
 		renewed, err := p.store.Renew(ctx, p.lease, p.policy.LeaseDuration)
 		if err != nil || renewed.Epoch != p.lease.Epoch || renewed.Holder != p.lease.Holder || renewed.Pool != p.lease.Pool || !renewed.ExpiresAt.After(now) {
 			p.nextReview, p.nextMaintenance = now.Add(p.policy.ReconcileInterval), now.Add(p.policy.MaintenanceInterval)
+			p.nextRenew = now.Add(min(p.policy.ReconcileInterval, p.policy.RenewInterval))
 			return errOwnership
 		}
 		p.lease = renewed
 	}
+	p.nextRenew = p.lease.ExpiresAt.Add(p.policy.RenewInterval - p.policy.LeaseDuration)
 	if !now.Before(p.nextMaintenance) {
 		p.nextMaintenance = now.Add(c.Timing.MaintenanceInterval)
 		if m := p.deps.Queue.Maintenance; m != nil {
 			if _, err := m.Maintain(ctx, p.config.Routing.Queue, c.MaintenanceBatch); err != nil {
+				p.nextReview = p.nextMaintenance
 				return errors.New("maintenance_failed")
 			}
 		}

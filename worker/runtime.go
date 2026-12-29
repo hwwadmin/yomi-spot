@@ -175,25 +175,23 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 		return err
 	}
 	// 抢占中的机器不能重新启动处理器。就绪前再查一次，覆盖较慢的准备和注册过程。
-	var startupNotice *protocol.Interruption
-	checkSpot := func() error {
+	checkSpot := func() (*protocol.Interruption, error) {
 		observer, ok := b.Guest.(InterruptionObserver)
 		if c.Source != protocol.Spot || !ok {
-			return nil
+			return nil, nil
 		}
 		call, cancel := context.WithTimeout(ctx, t.ControlTimeout)
 		defer cancel()
 		notice, err := observer.Interruption(call)
 		if err != nil || call.Err() != nil {
-			return errors.New("interruption check failed")
+			return nil, errors.New("interruption check failed")
 		}
 		if notice != nil {
-			startupNotice = notice
-			return ErrInterrupted
+			return notice, ErrInterrupted
 		}
-		return nil
+		return nil, nil
 	}
-	if err = checkSpot(); err != nil {
+	if _, err = checkSpot(); err != nil {
 		return err
 	}
 	if b.Module.Cleanup != nil {
@@ -239,12 +237,41 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 		}
 		reg.Instance = &id
 	}
-	call, cancel := context.WithTimeout(ctx, t.ControlTimeout)
-	registered, err := b.Control.Register(call, reg)
-	cancel()
-	if err != nil {
-		return errors.New("worker registration failed")
+	for {
+		reg.Offer, _ = w.current()
+		var registered protocol.Registered
+		for attempt := 0; ; attempt++ {
+			call, cancel := context.WithTimeout(ctx, t.ControlTimeout)
+			registered, err = b.Control.Register(call, reg)
+			cancel()
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, protocol.ErrUnavailable) || attempt >= 4 {
+				return errors.New("worker registration failed")
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(min(t.HeartbeatInterval, (100*time.Millisecond)<<attempt)):
+			}
+			if _, err = checkSpot(); err != nil {
+				return err
+			}
+		}
+		err = w.session(ctx, b, t, reg, registered, handlers, checkSpot)
+		if !errors.Is(err, protocol.ErrRegisterRequired) {
+			return err
+		}
+		previous := registered.Session
+		reg.Previous = &previous
+		reg.BootID = protocol.NewID()
 	}
+}
+
+func (w *runtime) session(ctx context.Context, b Bindings, t Timing, reg protocol.Registration, registered protocol.Registered, handlers map[protocol.TaskType]Binding, checkSpot func() (*protocol.Interruption, error)) error {
+	c, offer := b.Config, reg.Offer
+	var err error
 	id := registered.Session
 	if id.Scope == "" || id.ID == "" || id.Generation == 0 || id.BootID != reg.BootID || id.Worker.Pool != c.Pool || id.Worker.Source != c.Source ||
 		id.Worker.ID == "" || c.Source == protocol.Resident && id.Worker.ID != c.ResidentID || reg.Claims.Scope != "" && id.Scope != reg.Claims.Scope ||
@@ -275,7 +302,7 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 			return err == nil && h.Ready && call.Err() == nil
 		}
 	}
-	if err = checkSpot(); err != nil {
+	if startupNotice, err := checkSpot(); err != nil {
 		ack := protocol.Acknowledgement{Version: registered.Command.Version, ClaimsStopped: true, Drained: true}
 		seq := uint64(1)
 		if startupNotice != nil {
@@ -309,7 +336,7 @@ func (w *runtime) Run(ctx context.Context, b Bindings) (result error) {
 	stop()
 	<-done
 	snap := e.Snapshot()
-	if b.ValidUntil.IsZero() || time.Now().Before(b.ValidUntil) {
+	if !errors.Is(err, protocol.ErrRegisterRequired) && (b.ValidUntil.IsZero() || time.Now().Before(b.ValidUntil)) {
 		call, cancel := context.WithTimeout(base, t.ControlTimeout)
 		drained := idleErr == nil && snap.ClaimsStopped && snap.Occupied.Empty() && externalIdle(call, b.Tasks, id)
 		_ = b.Control.Leave(call, protocol.Departure{Session: id, Sequence: seq + 1, Occupied: snap.Occupied,
@@ -443,8 +470,19 @@ func (w *runtime) control(ctx context.Context, b Bindings, s *lifecycle.State, t
 			continue
 		default:
 		}
+		if errors.Is(err, protocol.ErrRegisterRequired) {
+			// 在旧尝试继续续租和提交期间，不能启动新的执行器或重复 Prepare。
+			s.Executor.StopClaims(ctx)
+			snap := s.Executor.Snapshot()
+			if snap.ClaimsStopped && snap.Occupied.Empty() {
+				return seq, protocol.ErrRegisterRequired
+			}
+		}
 		if err == nil && command.Session == s.ID && command.Version >= s.Command.Version {
-			if err = s.Apply(ctx, command); err != nil {
+			if w.executor.TakeResourceBlock() && command.Intent == protocol.Run {
+				// 先上报不可用，至少等到下一次心跳才允许恢复。
+				s.Healthy = false
+			} else if err = s.Apply(ctx, command); err != nil {
 				return seq, err
 			}
 		}

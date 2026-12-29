@@ -31,7 +31,7 @@ func check(t testing.TB, err error) {
 		t.Fatal(err)
 	}
 }
-func connect(t *testing.T) *sql.DB {
+func connect(t testing.TB) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("YOMI_SPOT_TEST_DSN")
 	if dsn == "" {
@@ -43,7 +43,7 @@ func connect(t *testing.T) *sql.DB {
 	check(t, db.PingContext(t.Context()))
 	return db
 }
-func schema(t *testing.T, db *sql.DB) string {
+func schema(t testing.TB, db *sql.DB) string {
 	name := "spot_test_" + strings.ToLower(protocol.NewID())
 	if _, err := db.Exec("CREATE SCHEMA " + name); err != nil {
 		t.Fatal(err)
@@ -116,9 +116,8 @@ func setup(t *testing.T, mapped bool) *fixture {
 }
 
 func (f *fixture) scheduler() {
-	fin, err := pgqueue.BindFinalizer(f.mapping)
-	check(f.t, err)
-	f.q, err = pgqueue.OpenTableScheduler(f.ctx, f.b, f.table, fin)
+	var err error
+	f.q, err = pgqueue.OpenMappedScheduler(f.ctx, f.b, f.table, f.mapping)
 	check(f.t, err)
 }
 func (f *fixture) source(b pgqueue.Binding, h worker.Handler[int, int]) pgqueue.TableSource {
@@ -130,9 +129,7 @@ func (f *fixture) source(b pgqueue.Binding, h worker.Handler[int, int]) pgqueue.
 	if h == nil {
 		h = func(_ context.Context, v int) (int, error) { return v * v, nil }
 	}
-	binding, err := tableworker.Bind(f.mapping, h)
-	check(f.t, err)
-	s, err := tableworker.Open(f.ctx, b, f.table, binding)
+	s, err := tableworker.OpenSingle(f.ctx, b, f.table, f.mapping, h)
 	check(f.t, err)
 	return s
 }

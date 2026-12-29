@@ -42,10 +42,11 @@ yomi-spot/
 │       ├── lifecycle/              启动、自检、心跳、停领、排空、退出
 │       └── execution/              领取、并发、执行、续期、提交、清理
 ├── protocol/                       两端共享的注册、指令、心跳和确认消息
+├── controlhttp/                    可挂载的控制处理器与 HTTPS 客户端
 ├── task/                           任务源、需求采样、领取约束与恢复契约
 │   └── tasktest/                   供接入方复用的任务源契约测试
 ├── state/                          引擎运行状态存储契约
-├── deploy/                         制品描述、部署计划与兼容性校验
+├── deploy/                         制品描述、兼容性校验、验签与安装
 ├── provider/                       控制端云资源管理契约
 │   └── tencent/
 │       ├── guest/                  属于核心，节点身份与抢占信号
@@ -72,6 +73,7 @@ yomi-spot/
 ├── integration/                    核心联调，使用模拟实现
 ├── examples/                       以接入方视角编写的独立样例
 │   ├── minimal/                    最小业务处理器与本地执行
+│   ├── artifacts/                  长任务进度与多产物导出
 │   └── mixed/                      同一资源池的常驻与竞价协作
 └── docs/                           架构、接入、部署与调度设计
     ├── project-layout.md
@@ -96,7 +98,8 @@ yomi-spot/
 | `protocol` | [身份与容量](../protocol/identity.go)、[领取能力与授权版本](../protocol/admission.go)、[注册](../protocol/registration.go)、[心跳](../protocol/heartbeat.go)、[指令与许可](../protocol/command.go) | 声明两端共享的值对象。消息不包含业务载荷、密钥或配置副本 |
 | `task` | [Definition](../task/definition.go)、[TypedClient](../task/client.go)、[TaskSource](../task/source.go)、[Scheduler](../task/scheduler.go)、[DemandSource](../task/demand.go)、[Admission](../task/admission.go)、[DecideFunc](../task/dispatch.go)、[Recovery](../task/recovery.go) | 任务源按角色提供能力。常驻预留、领取与采购共享路由匹配约束 |
 | `state` | [Store 与 Change](../state/store.go)、[运行记录](../state/records.go) | 池级控制权、按修订号原子写入、操作对账与恢复通知。只保存运行事实 |
-| `deploy` | [Deployment、Compatibility 与 Report](../deploy/deployment.go) | 描述不可变制品、版本核验证据及安装进度 |
+| `deploy` | [Deployment、Compatibility 与 Report](../deploy/deployment.go)、[Install](../deploy/install.go) | 描述不可变制品、版本与安装进度，验签并发布制品 |
+| `controlhttp` | [Handler、NewClient](../controlhttp/http.go) | 借用宿主的 HTTPS 与身份认证，在引擎与 Worker 之间传递控制消息 |
 | `provider` | [Provider](../provider/provider.go)、[Inventory 与 Result](../provider/observation.go) | 按候选模板创建竞价节点，区分请求受理、云端确认与结果未知 |
 | `provider/tencent/guest` | [Config 与 HTTPClient](../provider/tencent/guest/config.go) | 节点侧本机身份和抢占观察的访问参数 |
 | `postgres/pgstate`、`postgres/pgqueue` | [控制状态库](../postgres/pgstate/config.go)、[队列配置](../postgres/pgqueue/config.go)、[标准角色](../postgres/pgqueue/roles.go)、[已有业务表](../postgres/pgqueue/table.go) | 独立装配。SQL 事务只在 PostgreSQL 模块内使用 |

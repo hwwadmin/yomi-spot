@@ -60,7 +60,7 @@ func (p *pool) create(ctx context.Context, c planner.Placement) error {
 }
 
 func (p *pool) terminate(ctx context.Context, n state.Node) error {
-	if n.Phase == state.Terminating || n.Phase == state.Ended || !p.verified(ctx, n, n.Phase == state.Deploying) {
+	if n.Phase == state.Terminating || n.Phase == state.Ended || !p.verified(ctx, n, n.Phase == state.Deploying || n.AnomalyCode == "worker_offline") {
 		return errOwnership
 	}
 	op := state.Operation{ID: protocol.NewID(), Kind: state.Terminate, NodeID: n.Owner.NodeID, Target: n.Instance, IdempotencyKey: protocol.NewID(), RegisteredAt: time.Now()}
@@ -113,20 +113,29 @@ func (e *runtime) SetIntent(ctx context.Context, t Target, intent protocol.Inten
 		return errPool
 	}
 	return e.withPool(ctx, t.Pool, func(p *pool) error {
-		matched := false
-		for id, m := range p.members {
-			if (t.Source == "" || id.Source == t.Source) && (t.WorkerID == "" || id.ID == t.WorkerID) {
-				m.intent, m.draining = intent, false
-				// 主动停领不依赖下一轮采样成功。恢复接单仍须完成授权复核。
-				if intent != protocol.Run {
-					m.Issued = p.desired(m, planner.Decision{})
-					m.InstalledGrant = nil
-				}
-				matched = true
+		var changes []state.Session
+		for _, rec := range p.snapshot.Sessions {
+			id := rec.ID.Worker
+			m := p.members[id]
+			if m != nil && rec.ID == m.ID && (t.Source == "" || id.Source == t.Source) && (t.WorkerID == "" || id.ID == t.WorkerID) {
+				rec.RequestedIntent = intent
+				changes = append(changes, rec)
 			}
 		}
-		if !matched {
+		if len(changes) == 0 {
 			return errPool
+		}
+		if err := p.commit(ctx, state.Change{Sessions: changes}); err != nil {
+			return err
+		}
+		for _, rec := range changes {
+			m := p.members[rec.ID.Worker]
+			m.intent, m.draining = intent, false
+			// 主动停领不依赖下一轮采样成功。恢复接单仍须完成授权复核。
+			if intent != protocol.Run {
+				m.Issued = p.desired(m, planner.Decision{})
+				m.InstalledGrant = nil
+			}
 		}
 		p.nextReview = time.Time{}
 		return nil

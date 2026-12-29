@@ -127,7 +127,6 @@ func OpenScheduler(ctx context.Context, b Binding) (task.Scheduler, error) {
 }
 
 type executor struct{ q *queue }
-type standard struct{ *executor }
 
 func (e *executor) Capabilities() protocol.ClaimCapabilities {
 	return protocol.ClaimCapabilities{Scope: e.q.Scope(), Modes: []protocol.ClaimMode{protocol.SingleSource, protocol.AtomicReservation}}
@@ -137,7 +136,7 @@ func OpenWorker(ctx context.Context, b Binding) (Source, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &standard{&executor{q}}, nil
+	return &executor{q}, nil
 }
 
 func BindFinalizer[I, O any](m Mapping[I, O]) (Finalizer, error) {
@@ -150,31 +149,36 @@ func BindFinalizer[I, O any](m Mapping[I, O]) (Finalizer, error) {
 	}}, nil
 }
 
-func OpenTableScheduler(ctx context.Context, b Binding, table Table, first Finalizer, rest ...Finalizer) (task.Scheduler, error) {
+// OpenMappedScheduler 复用单类型的业务映射，自动绑定过期写回。
+func OpenMappedScheduler[I, O any](ctx context.Context, b Binding, table Table, m Mapping[I, O]) (task.Scheduler, error) {
+	f, err := BindFinalizer(m)
+	if err != nil {
+		return task.Scheduler{}, err
+	}
+	return OpenTableScheduler(ctx, b, table, f)
+}
+
+// OpenTableScheduler 未提供终结绑定时，查询不得投影非空 deadline。
+func OpenTableScheduler(ctx context.Context, b Binding, table Table, finalizers ...Finalizer) (task.Scheduler, error) {
 	q, err := open(ctx, b, &table)
 	if err != nil {
 		return task.Scheduler{}, err
 	}
 	q.finalizers = map[protocol.TaskType]Finalizer{}
-	for _, f := range append([]Finalizer{first}, rest...) {
+	for _, f := range finalizers {
 		if f.expire == nil || q.routes[f.typ].Queue == "" || q.finalizers[f.typ].expire != nil {
 			return task.Scheduler{}, errInvalid
 		}
 		q.finalizers[f.typ] = f
 	}
-	if len(q.routes) != len(q.finalizers) {
+	if len(finalizers) > 0 && len(q.routes) != len(q.finalizers) {
 		return task.Scheduler{}, errInvalid
 	}
 	return q.scheduler(), nil
 }
 
 // TableSource 是 tableworker 装配所需的执行能力。
-type TableSource interface {
-	task.CapableSource
-	task.Renewer
-	task.Releaser
-	task.Resolver
-}
+type TableSource = Source
 
 // OpenTableWorker 供 tableworker.Open 绑定已完成类型检查的映射。
 func OpenTableWorker(ctx context.Context, b Binding, table Table, bindings []Mapping[[]byte, []byte]) (TableSource, error) {

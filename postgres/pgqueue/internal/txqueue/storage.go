@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/protocol"
@@ -13,6 +14,7 @@ import (
 
 // Job 是两类入口共用的持久运行事实。业务表不复制输入和输出。
 type Job struct {
+	Weight int64
 	TaskRecord
 	Route                                protocol.Route
 	Version, DedupKey, InputID, ActiveID string
@@ -64,6 +66,9 @@ func (t *Tx) Attempt(ctx context.Context, id task.ExecutionID) (Attempt, error) 
 }
 
 func (t *Tx) SaveAttempt(ctx context.Context, a Attempt) error {
+	if a.End != nil {
+		a.EndedAt = t.At
+	}
 	data, err := json.Marshal(a)
 	if err != nil {
 		return err
@@ -85,7 +90,20 @@ func (t *Tx) SaveAttempt(ctx context.Context, a Attempt) error {
 }
 
 func (t *Tx) Active(ctx context.Context) ([]Attempt, error) {
-	rows, err := t.QueryContext(ctx, "SELECT data FROM "+t.Schema+".attempts WHERE pool=$1 AND active ORDER BY id", t.Key)
+	return t.active(ctx, "SELECT data,false FROM "+t.Schema+".attempts WHERE pool=$1 AND active ORDER BY id", t.Key)
+}
+
+// ActiveFor 先按会话索引缩小范围，再比对完整身份。一次查询读取取消标记。
+func (t *Tx) ActiveFor(ctx context.Context, s protocol.Session) ([]Attempt, error) {
+	list, err := t.active(ctx, "SELECT a.data,COALESCE((j.data->>'Cancel')::boolean,false) FROM "+t.Schema+".attempts a JOIN "+t.Schema+".jobs j USING(pool,task_id) WHERE a.pool=$1 AND a.active AND (a.data #>> '{Execution,ID,Session,ID}')=$2 ORDER BY a.id", t.Key, s.ID)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(list, func(a Attempt) bool { return a.Execution.ID.Session != s }), nil
+}
+
+func (t *Tx) active(ctx context.Context, query string, args ...any) ([]Attempt, error) {
+	rows, err := t.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -93,10 +111,10 @@ func (t *Tx) Active(ctx context.Context) ([]Attempt, error) {
 	var list []Attempt
 	for rows.Next() {
 		var data []byte
-		if err = rows.Scan(&data); err != nil {
+		var a Attempt
+		if err = rows.Scan(&data, &a.CancelRequested); err != nil {
 			return nil, err
 		}
-		var a Attempt
 		if err = json.Unmarshal(data, &a); err != nil {
 			return nil, err
 		}
@@ -129,6 +147,14 @@ func (t *Tx) SaveClaim(ctx context.Context, c Claim) error {
 	if err != nil {
 		return err
 	}
-	_, err = t.ExecContext(ctx, "INSERT INTO "+t.Schema+".claims(pool,session_id,request_id,data) VALUES($1,$2,$3,$4)", t.Key, Key(c.Authority.Session), c.RequestID, string(b))
+	var pruneAfter any
+	if c.Decision == task.NotApplied && !c.Authority.ValidUntil.IsZero() {
+		base := t.At
+		if c.Authority.ValidUntil.After(base) {
+			base = c.Authority.ValidUntil
+		}
+		pruneAfter = base.Add(24 * time.Hour)
+	}
+	_, err = t.ExecContext(ctx, "INSERT INTO "+t.Schema+".claims(pool,session_id,request_id,data,prune_after) VALUES($1,$2,$3,$4,$5)", t.Key, Key(c.Authority.Session), c.RequestID, string(b), pruneAfter)
 	return err
 }

@@ -1,6 +1,15 @@
 package protocol
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrRegisterRequired 仅在新控制端确认上一次会话仍是最新一代时返回。
+var ErrRegisterRequired = errors.New("worker registration required")
+
+// ErrUnavailable 表示短暂不可用，注册可沿用同一启动标识重试。
+var ErrUnavailable = errors.New("control temporarily unavailable")
 
 // Versions 是双方支持的协议版本闭区间。
 type Versions struct {
@@ -32,6 +41,7 @@ type Registration struct {
 	Source            Source
 	ResidentID        string // 仅常驻提供，竞价节点由控制端按已核实的实例反查。
 	BootID            string
+	Previous          *Session // 接管后换代时核对旧会话，防止迟到请求替换新进程。
 	Instance          *InstanceID
 	Build             Build
 	Versions          Versions

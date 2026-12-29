@@ -71,16 +71,27 @@ type dropReply struct {
 	pgqueue.TableSource
 	allow   chan struct{}
 	waiting atomic.Bool
+	before  atomic.Bool
+	after   atomic.Pointer[task.ExecutionID]
 }
 
 func (d *dropReply) Commit(ctx context.Context, c task.Completion) (task.Decision, error) {
+	// 先构造一次写入前故障。此时必须允许正常查证 NotApplied 并按原执行重提。
+	if string(c.Output) == "25" && d.before.CompareAndSwap(false, true) {
+		return task.Unknown, errors.New("before commit")
+	}
 	got, err := d.TableSource.Commit(ctx, c)
 	if got == task.Applied && string(c.Output) == "25" {
+		id := c.Execution.ID
+		d.after.Store(&id)
 		return task.Unknown, errors.New("response lost")
 	}
 	return got, err
 }
 func (d *dropReply) ResolveCommit(ctx context.Context, id task.ExecutionID) (task.Decision, error) {
+	if committed := d.after.Load(); committed == nil || *committed != id {
+		return d.TableSource.ResolveCommit(ctx, id)
+	}
 	d.waiting.Store(true)
 	select {
 	case <-ctx.Done():
@@ -173,6 +184,8 @@ func TestMixedLifecycle(t *testing.T) {
 		f.launch(e, v.Nodes[0].Instance, handler(2), nil)
 		f.until(e, "T3 T4", func(engine.PoolView) bool { return started[3].Load() == 2 && started[4].Load() == 2 })
 		drop := &dropReply{allow: make(chan struct{})}
+		unblock := sync.OnceFunc(func() { close(drop.allow) })
+		defer unblock()
 		f.launch(e, v.Nodes[1].Instance, handler(3), drop)
 		f.until(e, "T5", func(engine.PoolView) bool { return started[5].Load() == 3 })
 		close(hold[1])
@@ -199,7 +212,7 @@ func TestMixedLifecycle(t *testing.T) {
 		close(hold[6])
 		close(hold[5])
 		f.until(e, "committed but unresolved", func(v engine.PoolView) bool {
-			if !drop.waiting.Load() {
+			if !drop.before.Load() || drop.after.Load() == nil || !drop.waiting.Load() {
 				return false
 			}
 			d, err := f.q.Demand.Sample(f.ctx, task.SampleRequest{Queue: f.routing.Queue, SampleID: "probe"})
@@ -214,7 +227,7 @@ func TestMixedLifecycle(t *testing.T) {
 		if cloud.Terminates.Load() > 1 {
 			t.Fatal("early release")
 		}
-		close(drop.allow)
+		unblock()
 		f.until(e, "T4 completed and nodes released", func(v engine.PoolView) bool {
 			if v.Capacity.AllocatedSpotNodes != 0 || v.Capacity.ResidentReady != 1 || started[4].Load() != 1 {
 				return false

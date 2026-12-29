@@ -7,7 +7,11 @@ import (
 	"os"
 
 	"github.com/hwwadmin/yomi-spot/task"
+	"github.com/hwwadmin/yomi-spot/worker/internal/execution"
 )
+
+// ErrResourceUnavailable 表示本机暂时无法承接任务。骨架停领、归还，等待健康复查。
+var ErrResourceUnavailable = errors.New("worker resource unavailable")
 
 var errInput = errors.New("invalid task input")
 var errOutput = errors.New("invalid task output")
@@ -59,7 +63,7 @@ func (b Binding) invoke(ctx context.Context, root string, x task.Execution, inpu
 	if b.NeedsWorkDir {
 		dir, err := os.MkdirTemp(root, "attempt-")
 		if err != nil {
-			out.ReasonCode = "work_dir"
+			out.Outcome = execution.ReturnForCapacity
 			return
 		}
 		defer os.RemoveAll(dir)
@@ -75,6 +79,8 @@ func (b Binding) invoke(ctx context.Context, root string, x task.Execution, inpu
 		out.ReasonCode = "handler_canceled"
 	case err == nil:
 		out.Outcome, out.Output = task.Succeeded, data
+	case errors.Is(err, ErrResourceUnavailable):
+		out.Outcome = execution.ReturnForCapacity
 	case b.Classify != nil:
 		f := b.Classify(err)
 		if !f.Retryable {

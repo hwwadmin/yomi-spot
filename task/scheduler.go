@@ -28,6 +28,8 @@ type Scheduler struct {
 
 // SchedulerForFunc 声明 SDK 从同一自有适配器收集其已实现能力的入口。
 // 分开实现时也可以显式装配 Scheduler，不要求填充无用方法。
+//
+// Deprecated: 新接入直接调用 SchedulerFor。
 type SchedulerForFunc func(Scoped) (Scheduler, error)
 
 // CompatibilityReader 只核对队列内未终结工作的版本，包括延迟、待重试与可重投工作。

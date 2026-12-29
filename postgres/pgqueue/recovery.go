@@ -95,7 +95,7 @@ func (e *executor) Release(ctx context.Context, x task.Execution) (task.Decision
 
 func (q *queue) Active(ctx context.Context, s protocol.Session) (ids []task.ExecutionID, err error) {
 	_, err = q.run(ctx, sessionRef(s), false, func(ctx context.Context, t *txqueue.Tx) error {
-		list, err := t.Active(ctx)
+		list, err := t.ActiveFor(ctx, s)
 		if err != nil {
 			return err
 		}
@@ -110,23 +110,15 @@ func (q *queue) Active(ctx context.Context, s protocol.Session) (ids []task.Exec
 }
 
 func ActiveAttempt(ctx context.Context, b Binding, ref task.Reference) (id string, active bool, err error) {
-	db, err := openDB(ctx, b, "table")
+	mgr, err := OpenTableManager(ctx, b, ref.Queue)
 	if err != nil {
 		return "", false, err
 	}
-	_, err = db.Run(ctx, ref.Queue, false, func(ctx context.Context, t *txqueue.Tx) error {
-		list, err := t.Active(ctx)
-		if err != nil {
-			return err
-		}
-		for _, a := range list {
-			if a.Execution.ID.TaskID == ref.TaskID && t.At.Before(a.Execution.ExpiresAt) {
-				id, active = a.Execution.ID.AttemptID, true
-			}
-		}
-		return nil
-	})
-	return
+	info, err := mgr.Inspect(ctx, ref.TaskID)
+	if err != nil || info.Active == nil {
+		return "", false, err
+	}
+	return info.Active.ID.AttemptID, true, nil
 }
 
 func (q *queue) Recover(ctx context.Context, r task.Invalidation) error {
@@ -143,7 +135,7 @@ func (q *queue) Recover(ctx context.Context, r task.Invalidation) error {
 		if session != txqueue.Key(r.Session) {
 			return txqueue.ErrConflict
 		}
-		list, err := t.Active(ctx)
+		list, err := t.ActiveFor(ctx, r.Session)
 		if err != nil {
 			return err
 		}
@@ -168,6 +160,9 @@ func (q *queue) finalize(ctx context.Context, t *txqueue.Tx, j txqueue.Job, caus
 	var err error
 	if q.table != nil {
 		if cause == task.DeadlineExceeded {
+			if q.finalizers[j.Route.Type].expire == nil {
+				return false, errInvalid
+			}
 			w, err = q.finalizers[j.Route.Type].expire(ctx, t.Tx, jobRow(j), j.FailureCount)
 		} else {
 			w, err = q.mappings[j.Route.Type].Finish(ctx, t.Tx, jobRow(j), r)
@@ -190,6 +185,9 @@ func (q *queue) Maintain(ctx context.Context, ref protocol.QueueRef, limit int) 
 	var partial error
 	_, err := q.run(ctx, ref, true, func(ctx context.Context, t *txqueue.Tx) error {
 		report, partial = task.MaintenanceReport{}, nil
+		if _, err := t.ExecContext(ctx, "DELETE FROM "+t.Schema+".claims WHERE ctid IN (SELECT ctid FROM "+t.Schema+".claims WHERE pool=$1 AND prune_after<=$2 ORDER BY prune_after LIMIT $3)", t.Key, t.At, limit); err != nil {
+			return err
+		}
 		list, err := t.Active(ctx)
 		if err != nil {
 			return err
@@ -206,7 +204,7 @@ func (q *queue) Maintain(ctx context.Context, ref protocol.QueueRef, limit int) 
 				return nil
 			}
 		}
-		v, err := q.read(ctx, t)
+		v, err := q.read(ctx, t, expireRows)
 		if err != nil {
 			return err
 		}
@@ -242,7 +240,7 @@ func (q *queue) Maintain(ctx context.Context, ref protocol.QueueRef, limit int) 
 	return report, partial
 }
 
-func (s *standard) CheckOwnership(ctx context.Context, x task.Execution) (task.Ownership, error) {
+func (s *executor) CheckOwnership(ctx context.Context, x task.Execution) (task.Ownership, error) {
 	status := task.Revoked
 	_, err := s.q.run(ctx, sessionRef(x.ID.Session), false, func(ctx context.Context, t *txqueue.Tx) error {
 		a, ok, err := authorized(ctx, t, x)
@@ -265,7 +263,7 @@ func (s *standard) CheckOwnership(ctx context.Context, x task.Execution) (task.O
 	return status, nil
 }
 
-func (s *standard) ReportProgress(ctx context.Context, x task.Execution, p task.Progress) error {
+func (s *executor) ReportProgress(ctx context.Context, x task.Execution, p task.Progress) error {
 	if p.Completed < 0 || p.Total < 0 || p.Total > 0 && p.Completed > p.Total {
 		return errInvalid
 	}
@@ -281,6 +279,9 @@ func (s *standard) ReportProgress(ctx context.Context, x task.Execution, p task.
 		if err != nil {
 			return err
 		}
+		if j.Cancel || j.ActiveID != x.ID.AttemptID {
+			return txqueue.ErrStale
+		}
 		j.Progress = &p
 		if err = t.SaveJob(ctx, j); err != nil {
 			return err
@@ -290,7 +291,7 @@ func (s *standard) ReportProgress(ctx context.Context, x task.Execution, p task.
 	return err
 }
 
-func (s *standard) Watch(ctx context.Context, id protocol.Session) (<-chan task.Revocation, error) {
+func (s *executor) Watch(ctx context.Context, id protocol.Session) (<-chan task.Revocation, error) {
 	if id.Scope != s.q.Scope() || id.ID == "" {
 		return nil, txqueue.ErrScope
 	}
@@ -308,7 +309,7 @@ func (s *standard) Watch(ctx context.Context, id protocol.Session) (<-chan task.
 			}
 			next := map[task.ExecutionID]task.Ownership{}
 			_, err := s.q.run(ctx, sessionRef(id), false, func(ctx context.Context, t *txqueue.Tx) error {
-				list, err := t.Active(ctx)
+				list, err := t.ActiveFor(ctx, id)
 				if err != nil {
 					return err
 				}
@@ -317,12 +318,8 @@ func (s *standard) Watch(ctx context.Context, id protocol.Session) (<-chan task.
 					if x.ID.Session != id || !t.At.Before(x.ExpiresAt) {
 						continue
 					}
-					j, err := t.Job(ctx, x.ID.TaskID)
-					if err != nil {
-						return err
-					}
 					next[x.ID] = task.Held
-					if j.Cancel {
+					if a.CancelRequested {
 						next[x.ID] = task.CancelRequested
 					}
 				}

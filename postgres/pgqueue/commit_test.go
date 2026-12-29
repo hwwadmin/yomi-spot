@@ -46,8 +46,10 @@ func TestFailureDecisions(t *testing.T) {
 func TestCandidateTimeAndRouting(t *testing.T) {
 	now := time.Unix(100, 0)
 	var v view
+	v.purpose = expireRows
 	v.consider(txqueue.Job{Deadline: now.Add(time.Second), ReadyAt: now.Add(time.Second)}, false, now)
 	v.consider(txqueue.Job{ActiveID: "active", Deadline: now}, true, now)
+	v.purpose = claimRows
 	v.consider(txqueue.Job{ReadyAt: now}, true, now)
 	v.consider(txqueue.Job{}, false, now)
 	if len(v.ready) != 1 || len(v.expired) != 1 {

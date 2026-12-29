@@ -27,9 +27,11 @@ type Claim struct {
 // 仅已确认的业务失败推进 FailureCount。失租、坏行、重放和存储冲突均不消耗间隔。
 // 未领取的终结允许没有重试安排和尝试。Terminal 非空则不再加入需求和领取。
 type TaskRecord struct {
+	Round        uint64
 	Reference    task.Reference
 	PlanVersion  protocol.AllocationID
 	RetryDelays  []time.Duration
+	RetryByCode  map[string][]time.Duration
 	FailureCount int
 	RetryAt      time.Time
 	Terminal     *Terminal
@@ -51,12 +53,15 @@ type Terminal struct {
 // LastRenewalID 与新凭据同时更新，同号重放不再延长。执行凭据仅用于执行权核对。
 // End 为空时须复核执行权。没有阻止迟到写入的证据时，查证只能返回 Unknown。
 type Attempt struct {
-	Execution     task.Execution
-	RowVersion    string
-	Priority      int
-	ReadyAt       time.Time
-	LastRenewalID string
-	End           *AttemptEnd
+	CancelRequested    bool `json:"-"` // 仅 ActiveFor 联查得到，不随尝试持久化。
+	Round              uint64
+	StartedAt, EndedAt time.Time
+	Execution          task.Execution
+	RowVersion         string
+	Priority           int
+	ReadyAt            time.Time
+	LastRenewalID      string
+	End                *AttemptEnd
 }
 
 // EndReason 唯一确定可重放的操作。只有原操作可返回 Applied，其他操作返回 Lost。

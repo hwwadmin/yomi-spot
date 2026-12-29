@@ -43,6 +43,7 @@ type Demand struct {
 type GroupDemand struct {
 	Route         protocol.Route
 	Ready         int64
+	ReadyWeight   int64 // 可选的就绪任务权重之和，零表示按条数计算。
 	InFlight      int64
 	TargetSlots   *int // 可选的路由需求，含有效在途。nil 由 SDK 根据原始数量换算。
 	OldestReadyAt time.Time

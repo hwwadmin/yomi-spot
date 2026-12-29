@@ -38,10 +38,9 @@ func (s *State) Apply(ctx context.Context, c protocol.Command) error {
 		s.Healthy = false
 		return s.Executor.StopClaims(ctx)
 	}
-	if !s.Healthy {
-		s.Healthy = s.Check == nil || s.Check(ctx)
-	}
-	if !s.Healthy || c.Permit == nil {
+	// 运行中亦复查，资源耗尽时只停新领取，已有任务继续续期。
+	s.Healthy = s.Check == nil || s.Check(ctx)
+	if !s.Healthy || c.Permit == nil || !time.Now().Before(c.Permit.ExpiresAt) {
 		return s.Executor.StopClaims(ctx)
 	}
 	return s.Executor.Apply(ctx, c)
@@ -68,7 +67,7 @@ func (s *State) Heartbeat(ctx context.Context, seq uint64, offer protocol.Offer,
 	case protocol.Pause:
 		phase = protocol.Paused
 	case protocol.Run:
-		if s.Healthy {
+		if s.Healthy && !snap.ResourceBlocked {
 			phase = protocol.Ready
 		}
 	}

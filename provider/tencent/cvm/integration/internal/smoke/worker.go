@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/controlhttp"
 	"github.com/hwwadmin/yomi-spot/deploy"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/task"
@@ -45,17 +46,6 @@ func (c remote) post(ctx context.Context, path string, input, output any) error 
 		return errors.New("smoke call rejected")
 	}
 	return json.NewDecoder(res.Body).Decode(output)
-}
-func (c remote) Register(ctx context.Context, r protocol.Registration) (v protocol.Registered, err error) {
-	err = c.post(ctx, "/register", r, &v)
-	return
-}
-func (c remote) Heartbeat(ctx context.Context, h protocol.Heartbeat) (v protocol.Command, err error) {
-	err = c.post(ctx, "/heartbeat", h, &v)
-	return
-}
-func (c remote) Leave(ctx context.Context, d protocol.Departure) error {
-	return c.post(ctx, "/leave", d, new(bool))
 }
 func (c remote) Capabilities() protocol.ClaimCapabilities {
 	return protocol.ClaimCapabilities{Scope: Ref.Scope, Modes: []protocol.ClaimMode{protocol.SingleSource}}
@@ -116,6 +106,10 @@ func Run(ctx context.Context, c NodeConfig, g worker.Guest) error {
 	httpClient := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, Certificates: []tls.Certificate{cert}}},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer httpClient.CloseIdleConnections()
+	control, err := controlhttp.NewClient(c.Controller, httpClient)
+	if err != nil {
+		return err
+	}
 	api := remote{c.Controller, httpClient}
 	id, err := g.Identity(ctx)
 	if err != nil {
@@ -138,7 +132,7 @@ func Run(ctx context.Context, c NodeConfig, g worker.Guest) error {
 	}
 	return worker.New().Run(ctx, worker.Bindings{
 		Config:  worker.Config{Pool: Pool, Source: protocol.Spot, Build: d.Artifact.Build, Features: d.Artifact.Features, Timing: worker.Timing{HeartbeatInterval: 250 * time.Millisecond}},
-		Control: api, Tasks: api, Guest: g,
+		Control: control, Tasks: api, Guest: g,
 		Module: worker.Module{Check: func(ctx context.Context) (worker.Health, error) {
 			return worker.Health{Ready: ctx.Err() == nil}, ctx.Err()
 		}},

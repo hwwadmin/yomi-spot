@@ -16,6 +16,8 @@ type Handler[I, O any] func(context.Context, I) (O, error)
 // BindFunc 声明 SDK 将共享任务声明和处理器转换为统一运行时绑定的签名。
 // 不同输入输出类型可共存于同一个 Worker。永久解码失败不调用处理器，按原尝试提交 InvalidInput。
 // 结果无法编码时同样提交 InvalidOutput，不得伪装为成功、重跑处理器或无限归还。
+//
+// Deprecated: 新接入直接调用 Bind。
 type BindFunc[I, O any] func(task.Definition[I, O], Handler[I, O]) Binding
 
 // Binding 是骨架使用的字节级绑定。已有原始字节处理器也可直接绑定。
