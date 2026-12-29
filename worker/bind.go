@@ -1,0 +1,88 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+
+	"github.com/hwwadmin/yomi-spot/task"
+)
+
+var errInput = errors.New("invalid task input")
+var errOutput = errors.New("invalid task output")
+
+// Bind 把同一份任务声明和类型化处理器绑定到 Worker。
+func Bind[I, O any](d task.Definition[I, O], handle Handler[I, O]) Binding {
+	b := Binding{Type: d.Type}
+	if handle == nil {
+		return b
+	}
+	b.Handle = func(ctx context.Context, raw []byte) ([]byte, error) {
+		input, err := task.Decode(d.Input, raw)
+		if err != nil {
+			return nil, errInput
+		}
+		output, err := handle(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		data, err := task.Encode(d.Output, output)
+		if err != nil {
+			return nil, errOutput
+		}
+		return data, nil
+	}
+	return b
+}
+
+type executionContext struct {
+	context.Context
+	info Execution
+}
+
+func (c executionContext) Execution() Execution { return c.info }
+
+func (b Binding) invoke(ctx context.Context, root string, x task.Execution, input []byte, report func(context.Context, task.Progress) error) (out task.Completion) {
+	out = task.Completion{Execution: x, Outcome: task.Retryable}
+	defer func() {
+		if recover() != nil {
+			out = task.Completion{Execution: x, Outcome: task.Retryable, ReasonCode: "handler_panic"}
+		}
+	}()
+	if b.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.Timeout)
+		defer cancel()
+	}
+	info := Execution{TaskID: x.ID.TaskID, DedupKey: x.DedupKey, AttemptID: x.ID.AttemptID, Logger: slog.Default().With("attempt", x.ID.AttemptID), Report: report}
+	if b.NeedsWorkDir {
+		dir, err := os.MkdirTemp(root, "attempt-")
+		if err != nil {
+			out.ReasonCode = "work_dir"
+			return
+		}
+		defer os.RemoveAll(dir)
+		info.WorkDir = dir
+	}
+	data, err := b.Handle(executionContext{ctx, info}, input)
+	switch {
+	case errors.Is(err, errInput):
+		out.Outcome, out.Cause = task.Failed, task.InvalidInput
+	case errors.Is(err, errOutput):
+		out.Outcome, out.Cause = task.Failed, task.InvalidOutput
+	case ctx.Err() != nil:
+		out.ReasonCode = "handler_canceled"
+	case err == nil:
+		out.Outcome, out.Output = task.Succeeded, data
+	case b.Classify != nil:
+		f := b.Classify(err)
+		if !f.Retryable {
+			out.Outcome = task.Failed
+		}
+		out.ReasonCode = f.Code
+	default:
+		out.ReasonCode = "handler_error"
+	}
+	return
+}

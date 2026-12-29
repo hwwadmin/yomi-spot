@@ -1,0 +1,22 @@
+[Unit]
+Description=Yomi Spot single-instance integration worker
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/yomi-releases
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=yomi-smoke
+ExecStartPre=+/usr/local/libexec/yomi-smoke-install
+ExecStart=/opt/yomi-smoke/worker
+Restart=on-failure
+RestartSec=10s
+RestartPreventExitStatus=75
+TimeoutStartSec=180s
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

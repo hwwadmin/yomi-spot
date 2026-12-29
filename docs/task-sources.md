@@ -2,24 +2,32 @@
 
 **没有现成队列，选 PostgreSQL 标准队列。业务行就是工作项，且结果需要与业务状态同库提交，选已有表映射。** 已经有可靠任务服务的项目仍可直接接入原生接口。
 
-当前只有声明。名字以 `Func` 结尾的装配入口表示 SDK 计划提供的函数签名。业务方不负责实现这些工厂。六份任务从提交到回收的例子见[接入审查与本轮调整](./postgres-task-lifecycle-review.md)。
+两种入口都已实现。可以直接查看[两端装配与回调](../postgres/integration/fixture_test.go)、[共享断言](../task/tasktest/assert.go)和[六份任务全流程](../postgres/integration/lifecycle_test.go)。
 
 ## 1. 两种 PostgreSQL 接入方式
 
 | 角色 | [标准队列](../postgres/pgqueue/roles.go) | [已有业务表](../postgres/pgqueue/table.go) |
 | --- | --- | --- |
-| 提交端 | `OpenProducerFunc[I,O]` 一次取得类型化客户端。直接提交、查询、等待或取消 | 沿用原生产事务、业务去重与查询入口，不向标准队列重复投递 |
-| 常驻服务 | `OpenSchedulerFunc` 只需连接绑定 | `OpenTableSchedulerFunc` 接收连接、表定义和各类型的过期写入绑定。复用 `Finish`，无需加载输入和处理器 |
-| Worker | `OpenWorkerFunc` 提供执行端，宿主用 `worker.BindFunc` 绑定处理器 | [`tableworker.BindFunc`](../postgres/pgqueue/tableworker/binding.go) 一次绑定映射和处理器，`OpenFunc` 返回包含处理器的任务源 |
+| 提交端 | `pgqueue.OpenProducer[I,O]` 一次取得类型化客户端。直接提交、查询、等待或取消 | 沿用原生产事务、业务去重与查询入口，不向标准队列重复投递 |
+| 常驻服务 | `pgqueue.OpenScheduler` 只需连接绑定 | `pgqueue.OpenTableScheduler` 接收连接、表定义和各类型的过期写入绑定。复用 `Finish`，无需加载输入和处理器 |
+| Worker | `pgqueue.OpenWorker` 提供执行端，宿主用 `worker.Bind` 绑定处理器 | [`tableworker.Bind`](../postgres/pgqueue/tableworker/open.go) 一次绑定映射和处理器，`tableworker.Open` 返回包含处理器的任务源 |
 | 业务交付 | 声明、处理函数和业务提交，无队列回调 | 一份共享 `List`，每种映射一组 `Load` 和 `Finish`。处理函数独立复用 |
 
 ### 项目首次装配
 
-1. 宿主执行所选迁移，读取自己的配置，按权限注入 [`pgqueue.Binding`](../postgres/pgqueue/config.go)。使用默认 schema 时只需 `DB *sql.DB`。样本默认有效 15 秒，执行租约默认 60 秒。宿主管理连接寿命，`pgstate` 独立选用。
+1. 宿主选择 PostgreSQL 驱动并注入 `*sql.DB`。用 [`pgqueue.Migrate(ctx, binding)`](../postgres/pgqueue/open.go) 显式安装或升级任务表，默认 schema 为 `spot_queue`。读取 `pgqueue.Scope(ctx, binding)` 返回的数据库标识填入 `Routing.Queue.Scope`。采用配套控制状态库时，另用 [`pgstate.Migrate`、`pgstate.Open`](../postgres/pgstate/store.go)，默认 schema 为 `spot_state`。迁移可重入，打开连接不会自动迁移。
 2. 项目共享 [`task.Definition[I,O]`](../task/definition.go) 和 [`task.Routing`](../task/client.go)。业务操作用稳定 ID 区分，业务行版本保护条件读写，输入输出版本描述编码契约。各角色分别核对实际队列和池。
 3. 常驻服务用 [`Engine.Run`](../engine/engine.go) 注入状态存储，将 `task.Scheduler` 交给 [`PoolDependencies.Queue`](../engine/pool.go)。首次 `ApplyPool` 可与 `Run` 并发进入，等待初始化成功、失败或上下文取消。无需自行轮询引擎是否就绪。
 4. Worker 将执行端交给 [`Bindings.Tasks`](../worker/config.go)，另提供本机身份、构建信息、认证通道和业务依赖。常驻和竞价使用同一个处理器。已有表入口已经包含处理器，禁止再填 `Bindings.Handlers`。注册前拒绝空绑定、重复类型、无法执行的映射或未知路由。
-5. SDK 只在内存中持有注入参数、查询及参数、回调和依赖。队列只保存任务、已生效的授权和执行决定。数据库连接、原始配置对象和密钥不进入任务表或控制消息。
+5. SDK 只在内存中持有注入参数、查询及参数、回调和依赖。数据库连接、原始配置对象和密钥不进入任务表或控制消息。任务输入、结果和业务键属于会持久化的数据，请勿将密钥放入这些字段。
+
+### 事务和连接边界
+
+同一实际队列由数据库生成的范围标识和池共同定位。每个池使用一种入口。切换到另一种入口时，先为新队列安装独立 schema，再由宿主停止旧提交和领取，用 [`SwitchQueue`](../engine/switch.go) 确认排空或移交。移交本身由宿主执行。发布时移除任务类型还要声明已生效的 `ReleaseCheck.Allowed`，SDK 会从旧队列核对未完成工作，包含延迟和退避中的任务。
+
+[共享事务](../postgres/pgqueue/internal/txqueue/db.go)使用池控制行串行化同池写入，跨池互不占用该行。独立写操作使用可串行化事务，只读采样使用可重复读快照。原事务明确回滚后，序列化冲突、死锁或 `RowChanged` 最多重试 4 次。`SubmitTx` 借用宿主事务和隔离级别，宿主负责整笔提交、回滚和冲突重试。禁止在该事务内调用 `Wait`。
+
+默认事务时限为 5 秒、样本有效期为 15 秒、执行租约为 60 秒。业务表候选通过游标每页取 256 行，按一致快照检查所有候选。当前实现优先保证一致性，大积压场景需实测完整候选扫描、同池写锁等待和历史记录增长。
 
 ### 标准队列
 
@@ -38,7 +46,7 @@
 | `Mapping.Load` | 用借入的短事务锁定并复核原行，返回类型化输入和 `LoadStatus` | 行变化时重选，永久无效时复用 `Finish`，成功授予执行权并提交后才调用处理器 |
 | `Mapping.Finish` | 按原行及版本写入摘要、大小和业务状态，返回 `WriteResult` | 查原决定，核实执行权或未执行终结条件，在同一事务中记录决定、退避或终态并释放占用 |
 
-**两个进程共用同一份映射定义。** 将声明、`Load`、`Finish` 放入 `pgqueue.Mapping[I,O]`。常驻服务用 `BindFinalizerFunc` 提取类型和 `Finish`，每个池内任务类型都必须覆盖。控制端可省略 `Load`，无需导入业务 Worker 包。Worker 端把同一映射和 `worker.Handler[I,O]` 交给 `tableworker.BindFunc`。同一对泛型参数贯穿读取、执行和写回，绑定完成后再组合多种任务。Worker 仅需绑定自己支持的类型。
+**两个进程共用同一份映射定义。** 将声明、`Load`、`Finish` 放入 `pgqueue.Mapping[I,O]`。常驻服务用 `pgqueue.BindFinalizer` 提取类型和 `Finish`，每个池内任务类型都必须覆盖。控制端可省略 `Load`，无需导入业务 Worker 包。Worker 端把同一映射和 `worker.Handler[I,O]` 交给 `tableworker.Bind`。同一对泛型参数贯穿读取、执行和写回，绑定完成后再组合多种任务。Worker 仅需绑定自己支持的类型。
 
 **权限变化。** 常驻服务没有在线 Worker 时也要终结过期任务，因此数据库账号须能执行 `Finish` 中的过期分支。该分支不接触处理器和业务输出。两端均须在 SDK 借出的同一事务中完成条件写入，不得自行提交、回滚、保留句柄或直接发送外部通知。回滚后回调可能重入，已提交的决定直接重放。
 
@@ -53,7 +61,7 @@
 
 SDK 按优先级降序、就绪时间升序、ID 文本字节序升序分页。分页和时间过滤由同一次读取统一控制，不能根据第一批过滤后的空集推断零需求。只读采样和试算不调用 `Load` 或 `Finish`。缩减任务版本时，只有能核实全部未终结类型才能提供兼容性证据。
 
-**计数和边界。** 一种映射需要三个业务回调，两种独立映射共享查询时共五个位置。计数不含处理器、原生产事务和迁移。需要展示执行中状态时，可通过 `ActiveAttemptFunc` 只读核对当前有效尝试。无持有者也可能在等待或退避，终态以业务表为准。修改业务行不能自动中断运行中的处理器。
+**计数和边界。** 一种映射需要三个业务回调，两种独立映射共享查询时共五个位置。计数不含处理器、原生产事务和迁移。需要展示执行中状态时，可通过 `pgqueue.ActiveAttempt` 只读核对当前有效尝试。无持有者也可能在等待或退避，终态以业务表为准。修改业务行不能自动中断运行中的处理器。
 
 ### 无法执行时如何收尾
 
@@ -88,12 +96,12 @@ SDK 按优先级降序、就绪时间升序、ID 文本字节序升序分页。�
 
 | 原接入方式 | 当前接入方式 |
 | --- | --- |
-| `OpenProducerFunc` 后用 `ClientForFunc` 再绑定，事务借用 `WithTx` | `OpenProducerFunc[I,O]` 接收一份 `ProducerConfig` 和声明，返回的客户端直接支持 `SubmitTx` 和 `Wait` |
+| `OpenProducerFunc` 后用 `ClientForFunc` 再绑定，事务借用 `WithTx` | `pgqueue.OpenProducer[I,O]` 接收一份 `ProducerConfig` 和声明，返回的客户端直接支持 `SubmitTx` 和 `Wait` |
 | `SubmissionPolicy.Retry`、`Table.Retry` | 删除两处设置。`PoolConfig.Retry` 只填一次。首次入队只确定保留规则，两种队列在首次领取时统一固定重试安排 |
 | `ListRowsFunc` 读取 `Scan.After`、`Limit` 后返回 `[]Row` | `Table.List` 只返回 `CandidateQuery`。保留业务筛选和字段映射，将未满足依赖的工作以 `eligible=false` 返回 |
 | `Load` 的布尔返回值 | 改成 `Loaded`、`RowChanged` 或 `InvalidRow`。临时存储故障仍返回错误 |
-| `BindTableFunc` 和 `worker.BindFunc` 各绑一次 | 将声明放进 `Mapping`，执行端一次调用 `tableworker.BindFunc`。`tableworker.OpenFunc` 交付执行端，移除另行传入的 `Handlers` |
-| 控制端只用列表，`Finish` 假设始终存在执行 ID | 控制端增加 `BindFinalizerFunc` 产生的绑定。`Finish` 兼容无执行 ID 的异常终结，核对控制端数据库写权限 |
+| `BindTableFunc` 和 `worker.Bind` 各绑一次 | 将声明放进 `Mapping`，执行端一次调用 `tableworker.Bind`。`tableworker.Open` 交付执行端，移除另行传入的 `Handlers` |
+| 控制端只用列表，`Finish` 假设始终存在执行 ID | 控制端增加 `pgqueue.BindFinalizer` 产生的绑定。`Finish` 兼容无执行 ID 的异常终结，核对控制端数据库写权限 |
 | 自有任务源实现了可选 `ReclaimExpired` | 如使用 SDK 定期维护，改用 `Maintain` 并分别报告收回的执行与已终结的过期任务。仅实现 `Claim`、`Commit` 的原生接入保持不变 |
 
 ### 其他已有任务系统
@@ -135,7 +143,7 @@ SDK 按优先级降序、就绪时间升序、ID 文本字节序升序分页。�
 
 ## 3. 验收场景
 
-以下是契约预期，尚未运行并发或数据库测试。
+下表列出契约预期。纯分配规则由[领取裁决测试](../task/dispatch_test.go)覆盖，存储行为和整池验收见[第三阶段验证记录](./implementation-plan.md#第三阶段验证记录)。
 
 | 输入或事件 | 预期 |
 | --- | --- |

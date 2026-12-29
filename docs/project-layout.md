@@ -1,6 +1,6 @@
 # 竞价节点管理引擎目录规划
 
-**当前阶段为接口定义。** 三个模块共用根目录的 `go.work`，最低 Go 版本均为 1.26.0。已声明类型、常量和接口，尚无构造函数、运行逻辑或外部依赖。联调、示例和迁移目录暂用 `.gitkeep` 保留。
+**当前进度**　三模块共用根目录的 `go.work`，最低 Go 版本均为 1.26.0。根模块提供[最小示例](../examples/minimal/main.go)、[混合池示例](../examples/mixed/main.go)和[进程内集成测试](../integration/runtime_test.go)，PostgreSQL 模块提供[数据库集成测试](../postgres/integration)，CVM 模块提供[离线与单台实机联调](../provider/tencent/cvm/integration/README.md)。付费测试尚未执行。
 
 **同一仓库维护三个 Go 模块。** 核心统一发布，PostgreSQL 和腾讯云 CVM 适配器各自发布。常驻服务从 `engine` 接入，业务程序从 `worker` 接入。常驻 Worker 和竞价 Worker 共用一套业务代码。
 
@@ -51,9 +51,13 @@ yomi-spot/
 │       ├── guest/                  属于核心，节点身份与抢占信号
 │       └── cvm/
 │           ├── go.mod              腾讯云 CVM 模块
-│           └── integration/        腾讯云控制端联调
+│           └── integration/        仅测试使用的双向 TLS 宿主、离线进程与付费联调
+│               ├── installer/      镜像安装任务示例
+│               ├── worker/         测试业务程序
+│               └── internal/smoke/ 安装与启动逻辑
 ├── postgres/
 │   ├── go.mod                      PostgreSQL 模块
+│   ├── internal/pgutil/            schema 校验与迁移执行
 │   ├── pgstate/                    引擎状态存储
 │   │   └── migrations/             资源归属、会话、控制权和操作记录迁移
 │   ├── pgqueue/                    标准队列与已有业务表
@@ -63,6 +67,7 @@ yomi-spot/
 │   └── integration/                真实 PostgreSQL 契约与并发测试
 ├── internal/
 │   ├── matching/                   路由与槽位匹配规则
+│   ├── snapshot/                   控制端与状态库共用的运行记录合并
 │   └── testkit/                    核心测试用的模拟云、时钟与故障注入
 ├── integration/                    核心联调，使用模拟实现
 ├── examples/                       以接入方视角编写的独立样例
@@ -176,9 +181,9 @@ yomi-spot/
 
 ### 本地开发与持续集成
 
-- **本地联调。** 根目录 [go.work](../go.work) 已关联 `.`、`./postgres` 和 `./provider/tencent/cvm`。直接在仓库内使用相对路径联调，三个 `go.mod` 均不添加本地 `replace`。当前没有外部依赖，后续由 Go 工具按需生成校验文件。参见 [Go 工作区指南](https://go.dev/ref/mod#workspaces)。
+- **本地联调。** 根目录 [go.work](../go.work) 关联 `.`、`./postgres` 和 `./provider/tencent/cvm`。三个 `go.mod` 均不添加本地 `replace`。数据库测试驱动由 [postgres/go.mod](../postgres/go.mod) 声明，腾讯云官方客户端与限流依赖仅由 [CVM 模块](../provider/tencent/cvm/go.mod) 引入。
 - **逐模块检查。** 发现仓库中的每个 `go.mod`，分别以其目录为工作目录，设置 `GOWORK=off` 后执行 `go mod tidy -diff`、`go test ./...` 和 `go vet ./...`。根目录的一次测试无法覆盖嵌套模块。三个模块各自提交需要的依赖校验文件。
-- **验证未发布的组合。** `pgqueue` 通过工作区引用尚未发布的核心接口。此时关闭工作区直接构建 `postgres` 会缺少核心版本。可用仓库外的临时 `-modfile` 映射本地核心进行预检。正式发布先发核心，在适配器中声明真实版本，再关闭工作区逐模块复验。
+- **验证未发布的组合。** PostgreSQL 和 CVM 模块通过工作区引用核心接口，关闭工作区独立构建前要补齐核心版本。可用仓库外的临时 `-modfile` 映射本地核心预检。正式发布先发核心，在适配器中声明真实版本，再关闭工作区逐模块复验。
 - **验证接入方视角。** 在仓库外使用干净的临时消费项目，按下表组合公开版本。分别查看 `go list -m all` 的模块列表和 `go list -deps ./...` 的包列表，核对依赖范围与编译结果。涉及多模块的联调不放在核心的测试代码中。
 
 | 消费项目 | 应选中的本仓库模块 | 重点验证 |
@@ -206,11 +211,13 @@ yomi-spot/
 
 ## 6. 实现顺序与验收
 
+按[第一期实施计划](./implementation-plan.md)逐批推进。步骤 01–03 验证调度规则，04–06 接通引擎和 Worker，07–11 验证数据库事务与恢复，12–13 接入腾讯云。
+
 | 阶段 | 涉及目录 | 通过条件 |
 | --- | --- | --- |
-| 1. 调度试算 | `engine`、`engine/internal/planner`、`task`、`provider`、`internal/testkit` | 不连接云和数据库，验证零常驻、混合负载、常驻掉线补位、排空收尾和反弹复用 |
+| 1. 调度试算 | `internal/matching`、`engine`、`engine/internal/planner`、`task`、`provider`、`internal/testkit` | 不连接云和数据库，验证零常驻、混合负载、常驻掉线补位、排空收尾和反弹复用 |
 | 2. 两端运行 | `protocol`、`engine/internal/session`、`worker` 及其内部包、`examples/minimal` | 同一处理器在两种 Worker 上复用，旧代次失效、停领和排空可以单独确认 |
 | 3. 一致性与恢复 | 核心的 `state`、`task/tasktest`、`engine/internal/reconcile`、`integration` 及 `postgres` 模块 | 模拟云与真实测试数据库验证并发领取、提交查证、控制端切换、节点对账和零台恢复 |
 | 4. 腾讯云部署 | 核心的 `deploy`、`provider/tencent/guest` 和 `examples/mixed` 及 `provider/tencent/cvm` 模块 | 核心样例用模拟实现，真实云端联调验证部署、准入、抢占和回收。常驻机器不发起云端销毁请求 |
 
-以上为后续实现与验收计划。当前检查覆盖模块解析、依赖方向、格式、构建与静态检查，尚无运行行为测试。
+本地时序测试使用 `testing/synctest`，内存任务源和模拟云集中在 `internal/testkit`。[共享任务源断言](../task/tasktest/assert.go)由两种真实 PostgreSQL 入口复用。数据库测试使用真实时间、独立连接与隔离 schema，付费云联调另行执行。

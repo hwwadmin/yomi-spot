@@ -30,6 +30,7 @@ type Config struct {
 	Source     protocol.Source
 	ResidentID string
 	Build      protocol.Build
+	Features   []string // 本次构建实际提供的协议扩展。
 	WorkRoot   string
 	Tuning     Tuning
 	Timing     Timing

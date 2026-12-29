@@ -1,0 +1,138 @@
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"time"
+
+	"github.com/hwwadmin/yomi-spot/engine/internal/reconcile"
+	"github.com/hwwadmin/yomi-spot/protocol"
+	"github.com/hwwadmin/yomi-spot/state"
+	"github.com/hwwadmin/yomi-spot/task"
+)
+
+func capacityID(c protocol.Capacity) string {
+	data, _ := json.Marshal(c)
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
+// 仅复核宿主重新注入的容量。不能从候选名或摘要重建创建参数。
+func (p *pool) restoreCapacity() {
+	if p.config.Spot == nil {
+		return
+	}
+	choices, err := scalingCandidates(p.config, p.deps.Providers, time.Now())
+	if err != nil {
+		return
+	}
+	for _, n := range p.snapshot.Nodes {
+		if n.Phase == state.Ended || n.CapacityID == "" {
+			continue
+		}
+		for _, choice := range choices {
+			if choice.Scope != n.Scope || choice.Spec.Key != n.CandidateKey {
+				continue
+			}
+			cap := protocol.Capacity{Slots: choice.Spec.Slots, Routes: choice.Routes, TypeLimits: choice.TypeLimits}
+			if capacityID(cap) == n.CapacityID {
+				p.pending[n.Owner.NodeID] = cap
+			}
+		}
+	}
+}
+
+func (p *pool) recordObservation(ctx context.Context, c state.Change) error {
+	n := c.Nodes[0]
+	if n.Phase == state.Ended {
+		for _, s := range p.snapshot.Sessions {
+			if s.ID.Worker.Source != protocol.Spot || s.ID.Worker.ID != n.Owner.NodeID || !s.InvalidatedAt.IsZero() {
+				continue
+			}
+			s.InvalidatedAt = n.EndedAt
+			c.Sessions = append(c.Sessions, s)
+			if p.deps.Queue.Recovery != nil {
+				c.Notifications = append(c.Notifications, state.Notification{ID: protocol.NewID(), Session: s.ID, ReasonCode: "node_ended"})
+			}
+		}
+	}
+	if err := p.commit(ctx, c); err != nil {
+		return err
+	}
+	if n.Phase == state.Ended {
+		delete(p.pending, n.Owner.NodeID)
+		id := protocol.WorkerID{Pool: n.Owner.Pool, ID: n.Owner.NodeID, Source: protocol.Spot}
+		if m := p.members[id]; m != nil {
+			m.intent = protocol.Stop
+			m.InstalledGrant = nil
+		}
+	}
+	return nil
+}
+
+func (p *pool) reconcile(ctx context.Context) error {
+	var pending error
+	for _, n := range p.snapshot.Nodes {
+		if n.Phase == state.Ended {
+			continue
+		}
+		// 在线进程在回收前单独验证。其余节点按原操作查证，包括重启时遗留的占位。
+		id := protocol.WorkerID{Pool: n.Owner.Pool, ID: n.Owner.NodeID, Source: protocol.Spot}
+		if m := p.members[id]; m != nil && m.alive(time.Now(), p.policy.HeartbeatTimeout) && n.Phase == state.Ready && n.AnomalyCode != "spot_interrupted" {
+			continue
+		}
+		var op state.Operation
+		for _, o := range p.snapshot.Operations {
+			if o.NodeID == n.Owner.NodeID && (o.Kind == state.Terminate) == (n.Phase == state.Terminating) {
+				op = o
+			}
+		}
+		cloud := reconcile.Cloud{Provider: p.provider(n.Scope)}
+		c, err := cloud.Reconcile(ctx, reconcile.Pending{Lease: p.lease, Revision: p.snapshot.Revision, Node: n, Operation: op})
+		if err != nil {
+			pending = err
+			continue
+		}
+		got := c.Nodes[0]
+		if reason := p.startupFailure(got, time.Now()); reason != "" {
+			if n.Instance == nil {
+				if err = p.recordObservation(ctx, c); err != nil {
+					return err
+				}
+			}
+			if err = p.reapStartup(ctx, got, reason); err != nil {
+				pending = err
+			}
+			continue
+		}
+		if n.Instance != nil && got.Phase == n.Phase && got.Observed == n.Observed && op.Status == c.Operations[0].Status {
+			continue
+		}
+		if err = p.recordObservation(ctx, c); err != nil {
+			return err
+		}
+	}
+	for _, note := range p.snapshot.Notifications {
+		if !note.DeliveredAt.IsZero() || time.Now().Before(note.RetryAt) {
+			continue
+		}
+		recovery := p.deps.Queue.Recovery
+		if recovery == nil || note.Session.Scope != recovery.Scope() {
+			pending = errOwnership
+			continue
+		}
+		err := recovery.Recover(ctx, task.Invalidation{NotificationID: note.ID, Session: note.Session, ReasonCode: note.ReasonCode})
+		note.Attempts++
+		if err != nil {
+			note.RetryAt = time.Now().Add(p.policy.ReconcileInterval)
+		} else {
+			note.DeliveredAt = time.Now()
+		}
+		if err = p.commit(ctx, state.Change{Notifications: []state.Notification{note}}); err != nil {
+			return err
+		}
+	}
+	return pending
+}

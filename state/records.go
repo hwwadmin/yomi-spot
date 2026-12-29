@@ -28,6 +28,7 @@ type Node struct {
 	Instance       *protocol.InstanceID
 	ReservedSlots  int
 	CandidateKey   string // 创建占位时的候选标识，不能据此重建能力映射或创建参数。
+	CapacityID     string // 创建时槽位与可承接路由的摘要，只用于重启后核对宿主重新注入的能力。
 	Phase          NodePhase
 	Observed       provider.InstanceState
 	ObservedAt     time.Time

@@ -2,7 +2,7 @@
 
 **yomi-spot** 是面向竞价节点的 Go SDK。调度引擎嵌入接入方的常驻服务，统一调度节点和 Worker。业务方基于 SDK 提供的 Worker 骨架实现任务处理、参数配置与采集。
 
-**当前进度**　三个 Go 模块已定义核心接口、配置对象和数据结构。可从[接口索引](./docs/project-layout.md#核心契约索引)查看各包的职责和依赖。下文描述设计目标，尚无可运行的调度、Worker、存储或云端实现。第一期计划接入腾讯云 CVM。
+**当前进度**　[第一期步骤 01–12](./docs/implementation-plan.md) 已完成。两种任务源已通过真实 PostgreSQL 回归。腾讯云 CVM 适配器、签名制品安装、独立 Worker 注册执行、模拟抢占与回收已通过离线验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机部署、平台抢占与释放仍待实测。
 
 ## SDK 形态
 
@@ -41,6 +41,17 @@
 - **业务扩展**定义参数来源、业务依赖、处理器和自定义采集项。
 - **云平台适配器**封装各平台的竞价采购、实例查询、回收和中断通知。
 
+## 本地运行
+
+在仓库根目录执行以下命令。最小示例用 [`worker.Bind`](./worker/bind.go) 绑定整数平方处理器，常驻 Worker 领取输入 7，提交结果 49 后退出。集成测试再加入模拟竞价节点，验证积压扩容、停领、排空和回收。
+
+```sh
+go run ./examples/minimal
+go test -count=1 ./integration
+```
+
+[示例](./examples/minimal/main.go)中的内存任务源、状态存储和本地控制通道只用于演示。实际接入时由宿主注入这些依赖、认证结果和配置，详见[Worker 接入指南](./docs/worker.md)。
+
 ## 开发工作区
 
 根目录的 [go.work](./go.work) 关联下列三个模块，统一使用 Go 1.26.0 作为最低版本。
@@ -58,10 +69,23 @@ go test ./... ./postgres/... ./provider/tencent/cvm/...
 go vet ./... ./postgres/... ./provider/tencent/cvm/...
 ```
 
-当前声明只依赖 Go 标准库和仓库内的包。`pgqueue` 通过 `go.work` 引用尚未发布的核心模块，独立发布前需声明对应的核心版本。仓库暂没有测试用例，`go test` 只能检查包能否编译。详见[项目目录规划](./docs/project-layout.md)。
+PostgreSQL 和腾讯云 CVM 模块通过 `go.work` 引用尚未发布的核心模块，独立发布前需声明对应版本。数据库驱动由宿主选择并注入 `*sql.DB`，仅集成测试使用 `github.com/lib/pq`。
+
+### PostgreSQL 验证
+
+将测试进程的 `YOMI_SPOT_TEST_DSN` 指向可创建 schema 的独立测试库，执行 `go test -count=1 -v ./postgres/integration`。未设置该变量时，数据库用例会跳过。每个用例使用随机 schema、独立连接池和测试结束清理。测试包含故障注入，勿使用生产库。SDK 本身不读取环境变量。
+
+[两种入口的装配示例](./postgres/integration/fixture_test.go)包含迁移、队列范围核对和业务表的三个回调。[混合池测试](./postgres/integration/lifecycle_test.go)展示如何启动引擎和 Worker，模拟提交回包丢失并核对排空与回收。
+
+### 腾讯云离线验证
+
+执行 `go run ./examples/mixed` 查看常驻优先与竞价扩缩容。执行 `go test -count=1 -v ./provider/tencent/cvm/...` 核对官方 Go SDK 的请求参数、模拟实例创建、独立进程自动安装、双向 TLS 注册、排空和回收。`go test -count=1 ./worker/... ./integration` 覆盖抢占时停领、任务归还和常驻接手。
+
+付费测试默认跳过。[联调说明](./provider/tencent/cvm/integration/README.md)包含镜像服务单元、构建命令、认证条件、限价和残留资源核验方法。
 
 ## 设计文档
 
+- [第一期实施计划](./docs/implementation-plan.md) — 13 个实现步骤、首批测试用例和两种 PostgreSQL 入口的共同验收场景
 - [Worker 骨架与业务接入指南](./docs/worker.md) — 从最小处理器到自有任务系统，按需选用扩展
 - [任务源接入与常驻优先分配](./docs/task-sources.md) — 标准队列、已有业务表和原生任务源扩展
 - [PostgreSQL 全流程审查与接口修订](./docs/postgres-task-lifecycle-review.md) — 异常终结、一次绑定、候选查询和池级重试

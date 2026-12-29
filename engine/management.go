@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/deploy"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/provider"
 	"github.com/hwwadmin/yomi-spot/state"
@@ -56,6 +57,7 @@ type NodeView struct {
 	ObservedAt    time.Time
 	ReservedSlots int
 	AnomalyCode   string
+	Deployment    *deploy.Report // 仅包含宿主实际报告的启动进度。
 }
 
 // WorkerView 的 Session 为空时表示没有当前有效会话。

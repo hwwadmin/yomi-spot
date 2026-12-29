@@ -51,10 +51,12 @@ type DescribeResponse struct {
 
 // Instance 是平台观测的最小事实集合，归属需由适配器与引擎核对。
 type Instance struct {
-	ID        string
-	State     string
-	CreatedAt time.Time
-	OwnerTags map[string]string
+	ID                                    string
+	State                                 string
+	ChargeType                            string // 仅 SPOTPAID 且标签完整时才可作为受管实例。
+	LatestOperation, LatestOperationState string
+	CreatedAt                             time.Time
+	OwnerTags                             map[string]string
 }
 
 // TerminateRequest 只退还指定地域中已核实的单台实例。

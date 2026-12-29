@@ -41,6 +41,7 @@ type Member struct {
 	Admission       session.Admission
 	LocalUsage      []protocol.RouteUsage
 	IdleVerified    bool
+	IdleSince       time.Time // 控制端核实的连续空闲起点，用于回收窗口。
 	DrainEligible   bool
 	RecycleEligible bool
 }
@@ -65,6 +66,8 @@ type Pending struct {
 // 每次恢复或试排均重新匹配共享槽和在途工作。没有可满足的候选时保留缺口并报告阻塞。
 type Decision struct {
 	SampleID       string
+	DemandSlots    int
+	FinishingSlots int
 	TargetSlots    int
 	SpotQuota      int
 	MissingSlots   int

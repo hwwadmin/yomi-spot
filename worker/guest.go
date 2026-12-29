@@ -2,9 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 
 	"github.com/hwwadmin/yomi-spot/protocol"
 )
+
+// ErrInterrupted 表示实例正在回收，宿主应正常退出并停止重启。
+var ErrInterrupted = errors.New("instance interrupted")
 
 // Guest 是竞价节点的本机身份能力，不包含云资源管理和凭据发现。
 type Guest interface {
