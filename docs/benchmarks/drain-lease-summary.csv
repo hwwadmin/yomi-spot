@@ -1,3 +1,0 @@
-run,elapsed_s,committed,rate_per_s,confirmed,distinct,submitted,lost,live,invalid,workers,drained_connections,renew_calls,renew_applied,commit_calls,commit_applied,resolve_calls,control_renew_calls,control_renew_rows,heartbeat_re_register,heartbeat_unavailable,heartbeat_other,wait_count,wait_ms
-mixed-10m,603.160,262337,434.94,262337,262337,262337,0,0,0,500,0,13119,13119,262337,262337,0,62,62,714,3524,2476,4485,36030.50
-resident-5m,302.352,130883,432.88,130883,130883,130883,0,0,0,500,0,6546,6546,130883,130883,0,30,30,0,0,0,339,1498.99
