@@ -345,7 +345,7 @@ func acquirePool(ctx context.Context, store state.Store, cfg Config, c PoolConfi
 		}
 	}
 	p := &pool{config: c, deps: d, events: events, lease: lease, store: store, snapshot: snap, policy: cfg.Timing, versions: cfg.Versions,
-		members: make(map[protocol.WorkerID]*member), boots: make(map[protocol.WorkerID]map[string]bool), pending: make(map[string]protocol.Capacity)}
+		members: make(map[protocol.WorkerID]*member), pending: make(map[string]protocol.Capacity)}
 	if snap.QueueScope == "" {
 		if err = p.commit(ctx, state.Change{QueueChange: &state.QueueChange{To: q.Scope, OperationID: protocol.NewID()}}); err != nil {
 			return nil, err

@@ -33,13 +33,18 @@ func (p *pool) verifyOwner(ctx context.Context, n state.Node, allowStopped bool)
 	if cloud == nil || n.Instance == nil || n.Owner.Pool != p.lease.Pool {
 		return errOwnership
 	}
-	var inventory provider.Inventory
-	err := p.waitIO(func() error {
-		var err error
-		inventory, err = cloud.Observe(ctx, []protocol.InstanceID{*n.Instance})
-		return err
-	})
-	if err != nil || !inventory.Complete || inventory.ObservedAt.IsZero() || inventory.ObservedAt.Before(n.ObservedAt) || len(inventory.Instances) == 0 {
+	inventory, batched := p.registrationFacts[*n.Instance]
+	if !batched {
+		err := p.waitIO(func() error {
+			var err error
+			inventory, err = cloud.Observe(ctx, []protocol.InstanceID{*n.Instance})
+			return err
+		})
+		if err != nil {
+			return protocol.ErrUnavailable
+		}
+	}
+	if !inventory.Complete || inventory.ObservedAt.IsZero() || inventory.ObservedAt.Before(n.ObservedAt) || len(inventory.Instances) == 0 {
 		return protocol.ErrUnavailable
 	}
 	x := inventory.Instances[0]
@@ -119,7 +124,11 @@ func (p *pool) latestSession(id protocol.WorkerID) state.Session {
 
 func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registration) (protocol.Registered, error) {
 	var reply protocol.Registered
-	err := e.withSession(ctx, r.Pool, r.Source, func(p *pool) error {
+	var instance *protocol.InstanceID
+	if r.Source == protocol.Spot && i.Principal != "" && i.Instance != nil && r.Instance != nil && *i.Instance == *r.Instance {
+		instance = i.Instance
+	}
+	err := e.withSession(ctx, r.Pool, instance, func(p *pool) error {
 		v, ok := p.versions.Negotiate(r.Versions)
 		mode := p.config.Claims.Mode
 		if !ok || r.BootID == "" || r.HeartbeatInterval <= 0 || r.HeartbeatInterval >= p.policy.HeartbeatTimeout || r.HeartbeatInterval >= p.policy.PermitDuration ||
@@ -150,7 +159,10 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 					intent = prev.RequestedIntent
 				}
 			}
-			if p.boots[id][r.BootID] {
+			// 同批旧代可能已从私有快照移出、尚未写入归档索引。
+			if p.staged != nil && slices.ContainsFunc(p.staged.Sessions, func(s state.Session) bool {
+				return s.ID.Worker == id && s.ID.BootID == r.BootID
+			}) {
 				return session.ErrInvalid
 			}
 			gen := uint64(1)
@@ -165,6 +177,19 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 			if m != nil {
 				gen = max(gen, m.ID.Generation+1)
 			}
+			if id.Source == protocol.Resident && p.snapshot.LatestResidentOnly && gen > 1 {
+				archive, ok := p.store.(state.SessionArchive)
+				if !ok {
+					return protocol.ErrUnavailable
+				}
+				used, err := archive.ResidentBootUsed(ctx, id, r.BootID)
+				if err != nil {
+					return protocol.ErrUnavailable
+				}
+				if used {
+					return session.ErrInvalid
+				}
+			}
 			sid := protocol.Session{Scope: p.config.Routing.Queue.Scope, Worker: id, ID: protocol.NewID(), Generation: gen, BootID: r.BootID}
 			if id.Source == protocol.Spot && p.retiring(id.ID) {
 				intent = protocol.Drain
@@ -174,7 +199,7 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 				cmd.Intent = protocol.Pause
 			}
 			m = &member{Current: session.Current{ID: sid, Issued: cmd, Claims: r.Claims, Mode: mode, ReceivedAt: time.Now()}, principal: i.Principal,
-				maximum: maximum, capacity: cap, build: r.Build, intent: intent}
+				maximum: maximum, capacity: cap, build: r.Build, intent: intent, heartbeatInterval: r.HeartbeatInterval}
 			if i.Instance != nil {
 				x := *i.Instance
 				m.instance = &x
@@ -184,10 +209,6 @@ func (e *runtime) Register(ctx context.Context, i Identity, r protocol.Registrat
 				return err
 			}
 
-			if p.boots[id] == nil {
-				p.boots[id] = make(map[string]bool)
-			}
-			p.boots[id][r.BootID] = true
 			p.members[id] = m
 			p.reviewSoon()
 		}
@@ -266,7 +287,10 @@ func (e *runtime) Heartbeat(ctx context.Context, i Identity, h protocol.Heartbea
 						break
 					}
 					n.Phase, n.ReadyAt = state.Ready, at
-					if err := p.commit(ctx, state.Change{Nodes: []state.Node{n}}); err != nil {
+					if p.staged != nil {
+						p.staged.Nodes = append(p.staged.Nodes, n)
+						p.snapshot.Apply(state.Change{Nodes: []state.Node{n}})
+					} else if err := p.commit(ctx, state.Change{Nodes: []state.Node{n}}); err != nil {
 						return err
 					}
 					break
@@ -305,12 +329,14 @@ func (e *runtime) Heartbeat(ctx context.Context, i Identity, h protocol.Heartbea
 		cmd = m.Issued.Clone()
 		return nil
 	}
-	err := e.heartbeat(ctx, h, handle)
-	return cmd, err
+	if err := e.heartbeat(ctx, h, handle); err != nil {
+		return protocol.Command{}, err
+	}
+	return cmd, nil
 }
 
 func (e *runtime) Leave(ctx context.Context, i Identity, d protocol.Departure) error {
-	return e.withSession(ctx, d.Session.Worker.Pool, d.Session.Worker.Source, func(p *pool) error {
+	return e.withSession(ctx, d.Session.Worker.Pool, nil, func(p *pool) error {
 		m := p.members[d.Session.Worker]
 		if m == nil || !m.matches(i, d.Session) || d.Sequence == 0 || m.Latest != nil && d.Sequence <= m.Latest.Sequence {
 			return session.ErrInvalid

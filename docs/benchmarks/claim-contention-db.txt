@@ -1,0 +1,60 @@
+=== mixed-final | PostgreSQL log (UTC 01:01:00 to 01:04:00, checkpoints and statement cancellations) ===
+2026-12-30 01:01:49.121 UTC [54] LOG:  checkpoint complete: wrote 3836 buffers (23.4%); 0 WAL file(s) added, 0 removed, 33 recycled; write=105.206 s, sync=0.310 s, total=105.805 s; sync files=238, longest=0.014 s, average=0.002 s; distance=540609 kB, estimate=541135 kB; lsn=1/47E05040, redo lsn=1/2A004F38
+2026-12-30 01:01:55.187 UTC [54] LOG:  checkpoint starting: wal
+2026-12-30 01:02:28.464 UTC [1331] ERROR:  canceling statement due to user request
+2026-12-30 01:02:28.465 UTC [1309] ERROR:  canceling statement due to user request
+2026-12-30 01:02:28.478 UTC [1340] ERROR:  canceling statement due to user request
+2026-12-30 01:02:59.064 UTC [1314] ERROR:  canceling statement due to user request
+2026-12-30 01:02:59.067 UTC [1422] ERROR:  canceling statement due to user request
+2026-12-30 01:02:59.137 UTC [1326] ERROR:  canceling statement due to user request
+2026-12-30 01:02:59.143 UTC [1284] ERROR:  canceling statement due to user request
+2026-12-30 01:02:59.233 UTC [1408] ERROR:  canceling statement due to user request
+2026-12-30 01:02:59.274 UTC [1291] ERROR:  canceling statement due to user request
+2026-12-30 01:03:06.778 UTC [1478] ERROR:  canceling statement due to user request
+2026-12-30 01:03:07.299 UTC [1582] ERROR:  canceling statement due to user request
+2026-12-30 01:03:07.313 UTC [1299] ERROR:  canceling statement due to user request
+2026-12-30 01:03:07.471 UTC [1609] ERROR:  canceling statement due to user request
+2026-12-30 01:03:08.599 UTC [1618] ERROR:  canceling statement due to user request
+2026-12-30 01:03:08.620 UTC [1574] ERROR:  canceling statement due to user request
+2026-12-30 01:03:08.679 UTC [1656] ERROR:  canceling statement due to user request
+2026-12-30 01:03:08.681 UTC [1650] ERROR:  canceling statement due to user request
+2026-12-30 01:03:08.684 UTC [1657] ERROR:  canceling statement due to user request
+2026-12-30 01:03:13.203 UTC [1674] ERROR:  canceling statement due to user request
+2026-12-30 01:03:19.144 UTC [1707] ERROR:  canceling statement due to user request
+2026-12-30 01:03:25.427 UTC [54] LOG:  checkpoint complete: wrote 3786 buffers (23.1%); 0 WAL file(s) added, 0 removed, 33 recycled; write=88.855 s, sync=0.952 s, total=90.240 s; sync files=235, longest=0.103 s, average=0.005 s; distance=540670 kB, estimate=541089 kB; lsn=1/6963B2B0, redo lsn=1/4B0047D0
+2026-12-30 01:03:41.228 UTC [54] LOG:  checkpoint starting: wal
+
+=== Independent databases | pg_stat_bgwriter / pg_stat_wal after each run ===
+=== mixed-final-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,2,4,2,4480,105139,811806837,44753
+=== mixed-base-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,2,3,2,5155,104547,817082548,46052
+=== resident-base-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,4,2,0,45469,331500473,24754
+=== resident-final-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,15,6,0,38850,307346179,17554
+=== resident-step3-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,21,17,0,81273,442591904,25378
+=== resident-base-repeat ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,4,1,0,45512,322278694,25523
+=== mixed-step3-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,6,2,0,53171,465336767,25949
+=== mixed-base-repeat ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,8,2,0,71777,539361861,34419
+=== mixed-preferred-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,2,3,2,4537,112519,848193874,49429
+=== resident-preferred-cold ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,4,2,0,50662,384131423,19277
+=== resident-preferred-recheck ===
+checkpoints_timed,checkpoints_req,checkpoint_write_time,checkpoint_sync_time,buffers_checkpoint,buffers_backend,wal_bytes,wal_sync
+0,1,4,2,0,57768,402127608,23254

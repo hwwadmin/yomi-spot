@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/internal/receipt"
+	"github.com/hwwadmin/yomi-spot/internal/watch"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/task"
 )
@@ -138,16 +139,8 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 			if pending.RequestID == "" {
 				pending = task.Renewal{Execution: x, RequestID: protocol.NewID()}
 			}
-			e.mu.Lock()
-			j.renewal = pending.RequestID
-			e.mu.Unlock()
-			call, stop := context.WithDeadline(ctx, x.ExpiresAt)
-			updated, d, err := renewer.Renew(call, pending)
-			if err != nil {
-				e.emit("renew_error", x, "")
-			}
-			stop()
-			if d == task.Lost || expired(x.ExpiresAt) {
+			updated, d := e.renew(ctx, j, renewer, pending)
+			if d == task.Lost {
 				e.emit("ownership_lost", x, "")
 				cancel()
 				if out != nil {
@@ -155,13 +148,9 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 				}
 				return
 			}
-			if d == task.Applied && updated.ID == x.ID && updated.Route == x.Route && updated.ExpiresAt.After(x.ExpiresAt) {
+			if d == task.Applied {
 				x = updated
 				pending = task.Renewal{}
-				e.mu.Lock()
-				j.x = x
-				j.renewal = ""
-				e.mu.Unlock()
 			}
 		}
 		if out == nil && (pending.RequestID == "" || ctx.Err() != nil) {
@@ -201,6 +190,34 @@ func (e *Executor) process(j *job, r task.ClaimResult, c protocol.Command, closi
 
 func expired(t time.Time) bool { return !t.IsZero() && !time.Now().Before(t) }
 
+func (e *Executor) renew(ctx context.Context, j *job, r task.Renewer, pending task.Renewal) (task.Execution, task.Decision) {
+	x := pending.Execution
+	e.mu.Lock()
+	if j.revoked == task.Revoked || expired(x.ExpiresAt) {
+		e.mu.Unlock()
+		return x, task.Lost
+	}
+	j.renewal = pending.RequestID
+	e.mu.Unlock()
+	call, stop := context.WithDeadline(ctx, x.ExpiresAt)
+	updated, d, err := r.Renew(call, pending)
+	stop()
+	if err != nil {
+		e.emit("renew_error", x, "")
+	}
+	if d == task.Lost || expired(x.ExpiresAt) {
+		return x, task.Lost
+	}
+	if d != task.Applied || updated.ID != x.ID || updated.Route != x.Route || !updated.ExpiresAt.After(x.ExpiresAt) {
+		return x, task.Unknown
+	}
+	e.mu.Lock()
+	j.x = updated
+	j.renewal = ""
+	e.mu.Unlock()
+	return updated, task.Applied
+}
+
 var ErrProgressUnavailable = errors.New("worker progress temporarily unavailable")
 
 func (e *Executor) reporter(j *job) func(context.Context, task.Progress) error {
@@ -229,6 +246,12 @@ func (e *Executor) reporter(j *job) func(context.Context, task.Progress) error {
 
 func (e *Executor) commit(j *job, result task.Completion) {
 	resolver, ok := e.source.(task.Resolver)
+	renewer, renewable := e.source.(task.Renewer)
+	protect := ok && renewable && e.renewBefore > 0 && !result.Execution.ExpiresAt.IsZero()
+	e.mu.Lock()
+	// 只在原提交预算内发起补续，永久拒绝不能无限保活。
+	renewUntil := time.Now().Add(e.limits.CommitTimeout)
+	e.mu.Unlock()
 	verify := false
 	// 前两次快速查证，持续不可用时逐步退避。
 	delay := 10 * time.Millisecond
@@ -239,6 +262,7 @@ func (e *Executor) commit(j *job, result task.Completion) {
 			j.stage = "verify"
 		}
 		revoked := j.revoked
+		timeout := e.limits.CommitTimeout
 		e.mu.Unlock()
 		if (!verify || !ok) && (revoked == task.Revoked || expired(result.Execution.ExpiresAt)) {
 			if !verify {
@@ -246,7 +270,13 @@ func (e *Executor) commit(j *job, result task.Completion) {
 			}
 			return
 		}
-		call, cancel := e.operation()
+		// 提交和续租串行。给超时后的查证和续租留出窗口，不能让等待
+		// 控制锁的提交独占整个租期。查证仍允许越过原租期确认已提交结果。
+		if protect && !verify && time.Now().Before(renewUntil) {
+			left := time.Until(result.Execution.ExpiresAt)
+			timeout = min(timeout, left-min(e.renewBefore, left/2))
+		}
+		call, cancel := context.WithTimeout(e.ctx, timeout)
 		var confirmed <-chan task.Outcome
 		if e.Observe != nil {
 			call, confirmed = receipt.Capture(call, result.Execution.ID)
@@ -279,6 +309,25 @@ func (e *Executor) commit(j *job, result task.Completion) {
 			return
 		case task.NotApplied:
 			verify = false
+			// 只在原提交明确未生效时续租。续租结果未知只能沿用同号、
+			// 同凭据查证，禁止并发重提或凭本地时钟延长执行权。
+			if protect && time.Now().Before(renewUntil) && time.Until(result.Execution.ExpiresAt) <= e.renewBefore {
+				req := task.Renewal{Execution: result.Execution, RequestID: protocol.NewID()}
+				for {
+					x, decision := e.renew(e.ctx, j, renewer, req)
+					if decision == task.Applied {
+						result.Execution = x
+						break
+					}
+					if decision == task.Lost {
+						e.emit("ownership_lost", result.Execution, "")
+						return
+					}
+					if !wait(e.ctx, 20*time.Millisecond) {
+						return
+					}
+				}
+			}
 		default:
 			if !verify {
 				e.emit("commit_unknown", result.Execution, "")
@@ -287,8 +336,14 @@ func (e *Executor) commit(j *job, result task.Completion) {
 		}
 		pause := max(20*time.Millisecond, delay)
 		delay = min(time.Second, delay*2)
-		if !verify && !result.Execution.ExpiresAt.IsZero() {
-			pause = min(pause, max(0, time.Until(result.Execution.ExpiresAt)))
+		if !result.Execution.ExpiresAt.IsZero() {
+			left := time.Until(result.Execution.ExpiresAt)
+			if protect && left > 0 && time.Now().Before(renewUntil) {
+				// 短租约下固定退避也可能消耗掉留给查证的窗口。
+				pause = min(pause, max(time.Millisecond, left/4))
+			} else if !verify {
+				pause = min(pause, max(0, left))
+			}
 		}
 		if !wait(e.ctx, pause) {
 			return
@@ -378,8 +433,9 @@ func (e *Executor) check(v task.Revocations, j *job) bool {
 }
 
 func (e *Executor) watch(v task.Revocations, id protocol.Session) {
+	ctx := watch.WithGroup(e.ctx, &e.wg)
 	for e.ctx.Err() == nil {
-		ch, err := v.Watch(e.ctx, id)
+		ch, err := v.Watch(ctx, id)
 		if err == nil && ch != nil {
 			e.mu.Lock()
 			e.watchDown = false

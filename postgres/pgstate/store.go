@@ -41,7 +41,7 @@ func Open(ctx context.Context, c Config) (state.Store, error) {
 	if c.TransactionTimeout == 0 {
 		c.TransactionTimeout = 5 * time.Second
 	}
-	if _, err = c.DB.ExecContext(ctx, "SELECT revision FROM "+s+".pools LIMIT 0"); err != nil {
+	if _, err = c.DB.ExecContext(ctx, "SELECT revision,header,seq,archived_at FROM "+s+".pools,"+s+".pool_records LIMIT 0"); err != nil {
 		return nil, err
 	}
 	return &store{Config: c, schema: s}, nil
@@ -107,20 +107,10 @@ func (s *store) Release(ctx context.Context, l state.Lease) error {
 func (s *store) Read(ctx context.Context, p protocol.Pool) (state.Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.TransactionTimeout)
 	defer cancel()
-	var snap state.Snapshot
-	var data []byte
-	var rev uint64
-	err := s.DB.QueryRowContext(ctx, "SELECT revision,snapshot FROM "+s.schema+".pools WHERE namespace=$1 AND pool=$2", p.Namespace, p.Name).Scan(&rev, &data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return state.Snapshot{Pool: p}, nil
+	snap := state.Snapshot{Pool: p, LatestResidentOnly: true}
+	if err := s.readRecords(ctx, s.DB, &snap); err != nil {
+		return state.Snapshot{}, err
 	}
-	if err != nil {
-		return snap, err
-	}
-	if err = json.Unmarshal(data, &snap); err != nil {
-		return snap, err
-	}
-	snap.Pool, snap.Revision = p, rev
 	return snap, nil
 }
 
@@ -131,7 +121,7 @@ func (s *store) Commit(ctx context.Context, c state.Change) (uint64, error) {
 	err := s.write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var raw []byte
 		guard := " WHERE namespace=$1 AND pool=$2 AND holder=$3 AND epoch=$4 AND revision=$5 AND expires_at>clock_timestamp()"
-		if err := tx.QueryRowContext(ctx, "SELECT snapshot FROM "+s.schema+".pools"+guard+" FOR UPDATE", p.Namespace, p.Name, l.Holder, l.Epoch, c.ExpectedRevision).Scan(&raw); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT header FROM "+s.schema+".pools"+guard+" FOR UPDATE", p.Namespace, p.Name, l.Holder, l.Epoch, c.ExpectedRevision).Scan(&raw); err != nil {
 			return err
 		}
 		var snap state.Snapshot
@@ -160,7 +150,10 @@ func (s *store) Commit(ctx context.Context, c state.Change) (uint64, error) {
 				return ErrConflict
 			}
 		}
-		snap.Apply(c)
+		if err := s.writeRecords(ctx, tx, c); err != nil {
+			return err
+		}
+		snap.Apply(state.Change{CommitID: c.CommitID, QueueChange: c.QueueChange, Pause: c.Pause, Scaling: c.Scaling, ReasonCode: c.ReasonCode})
 		for _, event := range c.Events {
 			data, err := json.Marshal(event)
 			if err != nil {
@@ -179,7 +172,7 @@ func (s *store) Commit(ctx context.Context, c state.Change) (uint64, error) {
 		if err != nil {
 			return err
 		}
-		return tx.QueryRowContext(ctx, "UPDATE "+s.schema+".pools SET revision=revision+1,snapshot=$6"+guard+" RETURNING revision", p.Namespace, p.Name, l.Holder, l.Epoch, c.ExpectedRevision, string(data)).Scan(&revision)
+		return tx.QueryRowContext(ctx, "UPDATE "+s.schema+".pools SET revision=revision+1,header=$6"+guard+" RETURNING revision", p.Namespace, p.Name, l.Holder, l.Epoch, c.ExpectedRevision, string(data)).Scan(&revision)
 	})
 	return revision, err
 }

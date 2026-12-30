@@ -36,6 +36,8 @@ type Maintainer interface {
 
 // MaintenanceReport 只统计本批已确认的状态变化。重复处理原决定不再计数。
 type MaintenanceReport struct {
-	Reclaimed int // 收回的执行尝试数，未消耗业务失败预算。
-	Expired   int // 确认过期终结的逻辑任务数。
+	PrunedClaims  int // 已超过查证保护期的未分配请求。
+	PrunedResults int // 已清空的过期结果正文，保留终态和提交证据。
+	Reclaimed     int // 收回的执行尝试数，未消耗业务失败预算。
+	Expired       int // 确认过期终结的逻辑任务数。
 }

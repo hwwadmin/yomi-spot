@@ -120,9 +120,11 @@ func (q *queue) ApplyAdmission(ctx context.Context, r task.AdmissionRequest) (re
 		if plan.Version != t.Version || plan.Install != (t.Allocation.ID != a.ID) {
 			return txqueue.ErrStale
 		}
-		allow := q.db.Parallel && plan.Independent && len(plan.Reservations) == 0
-		if q.table != nil && (plan.Install || !allow) {
-			if err := t.ReplaceLanes(ctx, a, allow, v.active); err != nil {
+		allow := plan.Independent && len(plan.Reservations) == 0
+		// 首次启用、降额或换代时若旧占用阻止拆分，下次复核可在其结束后恢复。
+		// 已安装的混合通道由前缀保护常驻，不随预留序号变化重复重建。
+		if q.table != nil && (plan.Install || !t.HasLanes || !q.db.Parallel || !allow && !t.Mixed) {
+			if err := t.ReplaceLanes(ctx, a, q.db.Parallel, allow, v.active); err != nil {
 				return err
 			}
 		}

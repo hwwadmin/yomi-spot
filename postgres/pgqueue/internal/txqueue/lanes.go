@@ -1,6 +1,7 @@
 package txqueue
 
 import (
+	"container/list"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -14,32 +15,38 @@ import (
 	"github.com/hwwadmin/yomi-spot/task"
 )
 
-// 仅拆分已由 Review 验证的同构、单来源授权。每个竞价 Grant 的额度之和
-// 不超过 SpotQuota，旧会话或降额后的超量在途工作仍然走整池裁决。
+// 单路由授权已由 BindReview 检查。再确认池、路由和会话额度可以完全拆开，
+// 且没有旧会话或超额在途。混合池只在保护全部常驻额度后的尾部并行领竞价任务。
 func independent(a task.Allocation, active []Attempt) bool {
-	if len(a.Grants) < 2 || len(a.Finishing) > 0 || len(a.RouteQuotas) > 0 {
+	if len(a.Grants) < 2 || len(a.Finishing) > 0 || len(a.Grants[0].Allowance.Capacity.Routes) != 1 {
 		return false
 	}
-	first := a.Grants[0]
-	if len(first.Allowance.Capacity.Routes) != 1 {
-		return false
-	}
-	route := first.Allowance.Capacity.Routes[0]
+	route := a.Grants[0].Allowance.Capacity.Routes[0]
 	budget := a.SpotQuota
+	if len(a.RouteQuotas) > 0 {
+		if len(a.RouteQuotas) != 1 || a.RouteQuotas[0].Route != route || a.RouteQuotas[0].Slots > budget {
+			return false
+		}
+		budget = a.RouteQuotas[0].Slots
+	}
 	available := make(map[protocol.Session]int, len(a.Grants))
 	for _, g := range a.Grants {
 		p := g.Allowance
-		if _, duplicate := available[g.Session]; duplicate {
-			return false
-		}
-		if g.Session.Worker.Source != first.Session.Worker.Source || len(p.Capacity.Routes) != 1 || p.Capacity.Routes[0] != route || len(p.RouteQuotas) != 0 || p.Quota < 0 {
+		if _, ok := available[g.Session]; ok || len(p.Capacity.Routes) != 1 || p.Capacity.Routes[0] != route || p.Quota < 0 || p.Quota > p.Capacity.Slots {
 			return false
 		}
 		if g.Session.Worker.Source == protocol.Spot {
-			if budget < p.Quota {
+			if p.Quota > budget {
 				return false
 			}
+			if len(p.RouteQuotas) != 0 || len(a.RouteQuotas) != 0 && p.Quota > 0 {
+				if len(p.RouteQuotas) != 1 || p.RouteQuotas[0].Route != route || p.RouteQuotas[0].Slots != p.Quota {
+					return false
+				}
+			}
 			budget -= p.Quota
+		} else if g.Session.Worker.Source != protocol.Resident || len(p.RouteQuotas) != 0 {
+			return false
 		}
 		available[g.Session] = p.Quota
 	}
@@ -53,29 +60,99 @@ func independent(a task.Allocation, active []Attempt) bool {
 	return true
 }
 
-func (t *Tx) ReplaceLanes(ctx context.Context, a task.Allocation, allow bool, active []Attempt) error {
+// 混合池使用不同的投影格式，老版本无法把缺失预留信息的文档当成合法授权。
+// revision 在这种投影中只累计成功的常驻领取，空领、查证和拒绝不能重置停滞窗口。
+type protectedLane struct {
+	Protected int
+	Single    task.Allocation
+}
+
+func (t *Tx) lockLanes(ctx context.Context) error {
+	rows, err := t.QueryContext(ctx, "SELECT CASE WHEN allocation ? 'Protected' THEN session_id END,revision FROM "+t.Schema+".claim_lanes WHERE pool=$1 FOR SHARE", t.Key)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var progress map[string]uint64
+	for rows.Next() {
+		t.HasLanes = true
+		var id sql.NullString
+		var seq uint64
+		if err := rows.Scan(&id, &seq); err != nil {
+			return err
+		}
+		if id.Valid {
+			t.Mixed = true
+			if seq == 0 {
+				continue
+			}
+			if progress == nil {
+				progress = make(map[string]uint64)
+			}
+			progress[id.String] = seq
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(progress) > 0 {
+		for i, p := range t.Progress {
+			t.Progress[i].Sequence = max(p.Sequence, progress[Key(p.Session)])
+		}
+	}
+	return nil
+}
+
+func (t *Tx) ReplaceLanes(ctx context.Context, a task.Allocation, enabled, allow bool, active []Attempt) error {
 	// 与控制行更新同事务。每笔并行领取也更新对应行，旧快照覆盖并发领取时
 	// DELETE 将发生序列化冲突，强制重新获取占用，不能漏掉刚刚生效的执行。
 	if _, err := t.ExecContext(ctx, "DELETE FROM "+t.Schema+".claim_lanes WHERE pool=$1", t.Key); err != nil {
 		return err
 	}
-	if !allow || !independent(a, active) {
+	if !enabled || !independent(a, active) {
+		return nil
+	}
+	prefix, spot := 0, false
+	for _, g := range a.Grants {
+		if g.Session.Worker.Source == protocol.Spot {
+			spot = true
+			continue
+		}
+		if g.Allowance.Quota > 4095-prefix {
+			return nil
+		}
+		prefix += g.Allowance.Quota
+	}
+	mixed := spot && prefix > 0
+	if !allow && !mixed {
 		return nil
 	}
 	type lane struct {
-		Session string
-		Grant   task.Allocation
+		Session  string
+		Grant    any
+		Sequence uint64
 	}
 	rows := make([]lane, len(a.Grants))
+	seq := make(map[protocol.Session]uint64)
+	if mixed {
+		for _, p := range t.Progress {
+			seq[p.Session] = p.Sequence
+		}
+	}
 	for i, g := range a.Grants {
 		one := a
 		one.Grants = a.Grants[i : i+1]
 		if g.Session.Worker.Source == protocol.Spot {
 			one.SpotQuota = g.Allowance.Quota
+			one.RouteQuotas = g.Allowance.RouteQuotas
 		}
-		rows[i] = lane{Key(g.Session), one}
+		rows[i] = lane{Session: Key(g.Session), Grant: one}
+		if mixed {
+			rows[i].Grant = protectedLane{Protected: prefix, Single: one}
+			rows[i].Sequence = seq[g.Session]
+		}
 	}
-	_, err := t.ExecContext(ctx, "INSERT INTO "+t.Schema+".claim_lanes(pool,session_id,allocation_id,allocation) SELECT $1,x->>'Session',$2::jsonb,x->'Grant' FROM jsonb_array_elements($3::jsonb) x", t.Key, Key(a.ID), Key(rows))
+	_, err := t.ExecContext(ctx, "INSERT INTO "+t.Schema+".claim_lanes(pool,session_id,allocation_id,allocation,revision) SELECT $1,x->>'Session',$2::jsonb,x->'Grant',(x->>'Sequence')::bigint FROM jsonb_array_elements($3::jsonb) x", t.Key, Key(a.ID), Key(rows))
 	return err
 }
 
@@ -117,17 +194,32 @@ func shared(ctx context.Context, tx *sql.Tx, q protocol.QueueRef) error {
 // 共享控制锁阻止安装/撤销与本次领取交错。会话行更新为并发同会话请求
 // 建立快照屏障，查证、失效检查和有效占用读取只需一次往返。
 func (db DB) bindLane(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, r task.ClaimRequest) (*Tx, error) {
-	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared($1,hashtext($2)),set_config('jit','off',true)", controlKey, Key(q)); err != nil {
-		return nil, err
-	}
 	t := &Tx{Tx: tx, Schema: db.Schema, Ref: q, Key: Key(q.Pool), writing: true, Parallel: true}
+	// 另一事务可能在绑定授权与扫描候选之间提交。届时任务锁已释放，
+	// 旧快照仍能看到该候选。只把当前库已授予的单 bigint 排他锁作为跳过提示。
+	// 两个 int 的控制锁属于另一个键空间。遗漏的键仍按原流程抢锁、冲突重试。
+	if r.LookupOnly {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared($1,hashtext($2)),set_config('jit','off',true)", controlKey, Key(q)); err != nil {
+			return nil, err
+		}
+	} else {
+		err := tx.QueryRowContext(ctx, `SELECT ARRAY(
+			SELECT (classid::bigint << 32) | objid::bigint FROM pg_catalog.pg_locks
+			WHERE locktype='advisory' AND objsubid=1 AND mode='ExclusiveLock' AND granted
+			AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) LIMIT 64
+		)::text FROM pg_advisory_xact_lock_shared($1,hashtext($2)),set_config('jit','off',true)`,
+			controlKey, Key(q)).Scan(&t.BusyKeys)
+		if err != nil {
+			return nil, err
+		}
+	}
 	query := fmt.Sprintf(`WITH authority AS (
  SELECT l.pool,l.session_id FROM %[1]s.control c
  JOIN %[1]s.queue_identity i ON i.scope=$2
  JOIN %[1]s.claim_lanes l ON l.pool=c.pool AND l.session_id=$4 AND l.allocation_id=c.allocation_id
  WHERE c.pool=$1 AND c.kind=$3 FOR SHARE OF c
  )
- UPDATE %[1]s.claim_lanes l SET revision=l.revision+1
+ UPDATE %[1]s.claim_lanes l SET revision=l.revision+CASE WHEN l.allocation ? 'Protected' THEN 0 ELSE 1 END
  FROM authority a WHERE l.pool=a.pool AND l.session_id=a.session_id
  RETURNING l.revision::text,l.allocation,clock_timestamp(),
  (SELECT data FROM %[1]s.claims WHERE pool=$1 AND session_id=$4 AND request_id=$5),
@@ -136,13 +228,40 @@ func (db DB) bindLane(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, r ta
 	var auth, held []byte
 	err := tx.QueryRowContext(ctx, query, t.Key, q.Scope, db.Kind, Key(r.Session), r.RequestID, r.Session.ID).Scan(&t.Version, &auth, &t.At, &t.lookup, &t.invalid, &held)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrWholePool
+		// 换代时旧会话没有投影。共享控制行锁证明本次快照内它已无任何新增许可，
+		// 只允许重放或持久化拒绝。与授权安装互斥，重复查证由请求主键仲裁。
+		// 当前授权仍在但未拆分的会话必须整池裁决。
+		query = fmt.Sprintf(`SELECT clock_timestamp(),(SELECT data FROM %[1]s.claims WHERE pool=$1 AND session_id=$4 AND request_id=$5)
+  FROM %[1]s.control c JOIN %[1]s.queue_identity i ON i.scope=$2
+  WHERE c.pool=$1 AND c.kind=$3 AND c.allocation_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements(NULLIF(c.allocation->'Grants','null'::jsonb)) g WHERE g->'Session'=$4::jsonb
+  ) FOR SHARE OF c`, db.Schema)
+		err = tx.QueryRowContext(ctx, query, t.Key, q.Scope, db.Kind, Key(r.Session), r.RequestID).Scan(&t.At, &t.lookup)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrWholePool
+		}
+		if err != nil {
+			return nil, err
+		}
+		t.Revoked = true
+		return t, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 	if err = json.Unmarshal(auth, &t.Allocation); err != nil {
 		return nil, err
+	}
+	if t.Allocation.Queue == (protocol.QueueRef{}) {
+		var lane protectedLane
+		if err = json.Unmarshal(auth, &lane); err != nil || lane.Protected <= 0 || lane.Protected > 4095 {
+			return nil, ErrScope
+		}
+		t.Allocation = lane.Single
+		t.Mixed = true
+		if r.Session.Worker.Source == protocol.Spot {
+			t.Protected = lane.Protected
+		}
 	}
 	if t.Allocation.Queue != q || len(t.Allocation.Grants) != 1 || t.Allocation.Grants[0].Session != r.Session {
 		return nil, ErrScope
@@ -166,45 +285,86 @@ func (db DB) bindLane(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, r ta
 	return t, nil
 }
 
-// 同一进程只让少量并发请求进入 SQL，按队列隔离多连接池。锁在取快照前取得。
-var lanes = struct {
-	sync.Mutex
-	byQueue map[protocol.QueueRef]*laneGate
-}{byQueue: map[protocol.QueueRef]*laneGate{}}
-
-type laneGate struct {
-	tokens       chan struct{}
-	users, limit int
+// 同一进程的多连接池按队列与来源共享名额。竞价积压不能把常驻请求
+// 堵在本地准入队尾；实际分配仍由同一套数据库事务和队首保护决定。
+type laneKey struct {
+	queue  protocol.QueueRef
+	source protocol.Source
+	lookup bool
 }
 
-func takeLane(ctx context.Context, q protocol.QueueRef) (func(), error) {
+var lanes = struct {
+	sync.Mutex
+	byQueue map[laneKey]*laneGate
+}{byQueue: map[laneKey]*laneGate{}}
+
+type laneGate struct {
+	running int
+	waiting list.List // chan struct{}，按到达顺序唤醒
+}
+
+// 查证不能发起新的领取，独立保留两路。重启和排空时会集中查证，
+// 不能让这些请求被新领取阻塞，也不随查证积压继续抢占连接。
+// 普通名额随当前压力收缩，不保留历史峰值。调用方持有 lanes 锁。
+func (g *laneGate) wake(key laneKey) {
+	users := g.running + g.waiting.Len()
+	if users == 0 {
+		delete(lanes.byQueue, key)
+		return
+	}
+	limit := min(8, 2+users/64)
+	// 竞价可能同时与常驻争用连接池，仍按原有阶梯扩容，给执行和续租留出余量。
+	if key.source == protocol.Spot {
+		limit = min(8, 2+2*(users/128))
+	}
+	if key.lookup {
+		limit = 2
+	}
+	for g.running < limit && g.waiting.Len() > 0 {
+		g.running++
+		close(g.waiting.Remove(g.waiting.Front()).(chan struct{}))
+	}
+}
+
+func takeLane(ctx context.Context, q laneKey) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ready := make(chan struct{})
 	lanes.Lock()
 	g := lanes.byQueue[q]
 	if g == nil {
-		g = &laneGate{tokens: make(chan struct{}, 8)}
+		g = &laneGate{}
 		lanes.byQueue[q] = g
 	}
-	g.users++
-	// 同池少量领取保持两路。在数百个请求集中排队时逐步增加并发，
-	// 上限八路，避免把续租和提交挤出连接池。一次突发结束即删除。
-	for g.limit < min(cap(g.tokens), 2+2*(g.users/128)) {
-		g.limit++
-		g.tokens <- struct{}{}
-	}
+	entry := g.waiting.PushBack(ready)
+	g.wake(q)
 	lanes.Unlock()
-	drop := func() {
+
+	release := func() {
 		lanes.Lock()
-		g.users--
-		if g.users == 0 {
-			delete(lanes.byQueue, q)
-		}
+		g.running--
+		g.wake(q)
 		lanes.Unlock()
 	}
 	select {
 	case <-ctx.Done():
-		drop()
+		lanes.Lock()
+		select {
+		case <-ready:
+			// 取消与交接同时发生，已经授出的名额也必须归还。
+			g.running--
+		default:
+			g.waiting.Remove(entry)
+		}
+		g.wake(q)
+		lanes.Unlock()
 		return nil, ctx.Err()
-	case <-g.tokens:
-		return func() { g.tokens <- struct{}{}; drop() }, nil
+	case <-ready:
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
 	}
 }

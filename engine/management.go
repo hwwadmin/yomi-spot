@@ -108,17 +108,21 @@ type WorkerView struct {
 
 // Capacity 分开表示需求、就绪、仅收尾、在途和采购占位。需求未知时不提供推算值。
 type Capacity struct {
-	PausedResidentSlots, PausedSpotSlots int // 已暂停的在线容量，未计入可用槽。
-	ResidentRegistered                   int
-	ResidentReady                        int
-	ResidentSlots                        int
-	ResidentFree                         int
-	SpotReady                            int
-	SpotSlots                            int
-	SpotOccupied                         int
-	PendingSlots                         int
-	AllocatedSpotNodes                   int
-	Estimate                             *Estimate
+	PausedResidentSlots, PausedSpotSlots    int // 已暂停的在线容量，未计入可用槽。
+	ResidentRegistered                      int
+	ResidentReady                           int
+	ResidentSlots                           int
+	ResidentFree                            int
+	SpotReady                               int
+	SpotSlots                               int
+	SpotOccupied                            int
+	PendingSlots                            int
+	AllocatedSpotNodes                      int
+	MaxSpotNodes                            int
+	PurchasesLastHour, MaxPurchasesPerHour  int // 按采购操作去重。小时上限为零表示未设置。
+	UnconfirmedCreates, TerminationsPending int // 均计入采购占位，收到释放证明后才退出。
+	RecoveryPending                         int // 尚未确认投递的执行权恢复通知。
+	Estimate                                *Estimate
 }
 
 // Estimate 对应同一采样时点。保底仅影响可调度目标，不提高竞价执行额度。

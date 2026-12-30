@@ -89,13 +89,39 @@ func (p *pool) verifySwitch(ctx context.Context, w QueueSwitch) error {
 		return errOwnership
 	}
 	if old.Occupancy != nil {
-		for _, s := range p.snapshot.Sessions {
-			if s.ID.Scope != w.From.Scope {
-				continue
+		idle := func(id protocol.Session) bool {
+			if id.Scope != w.From.Scope {
+				return true
 			}
-			active, err := old.Occupancy.Active(ctx, s.ID)
-			if err != nil || len(active) > 0 {
+			active, err := old.Occupancy.Active(ctx, id)
+			return err == nil && len(active) == 0
+		}
+		for _, s := range p.snapshot.Sessions {
+			if !idle(s.ID) {
 				return errOwnership
+			}
+		}
+		// 新代上线不代表旧代的执行权已失效。切换时也要检查已归档的会话。
+		if p.snapshot.LatestResidentOnly {
+			archive, ok := p.store.(state.SessionArchive)
+			if !ok {
+				return errOwnership
+			}
+			var before int64
+			for {
+				page, err := archive.ArchivedSessions(ctx, w.From.Pool, before, 256)
+				if err != nil || page.Next < 0 || before != 0 && page.Next >= before {
+					return errOwnership
+				}
+				for _, r := range page.Rows {
+					if !idle(r.Session.ID) {
+						return errOwnership
+					}
+				}
+				if page.Next == 0 {
+					break
+				}
+				before = page.Next
 			}
 		}
 	}

@@ -139,8 +139,11 @@ func TestTableNoDeadlineAndClaimPruning(t *testing.T) {
 	lookup := task.ClaimRequest{Authority: task.Authority{Session: original.Session}, RequestID: original.RequestID, LookupOnly: true}
 	_, err = src.Claim(f.ctx, lookup)
 	check(t, err)
-	_, err = q.Maintenance.Maintain(f.ctx, f.routing.Queue, 2)
+	report, err := q.Maintenance.Maintain(f.ctx, f.routing.Queue, 2)
 	check(t, err)
+	if report.PrunedClaims != 4096 {
+		t.Fatal(report)
+	}
 	var n int
 	check(t, f.b.DB.QueryRow("SELECT count(*) FROM "+f.b.Schema+".claims").Scan(&n))
 	if n != 8 {

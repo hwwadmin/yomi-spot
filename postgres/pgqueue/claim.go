@@ -46,6 +46,9 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 			result.Reason = c.Reason
 			return t.SaveClaim(ctx, c)
 		}
+		if t.Revoked {
+			return reject(true)
+		}
 		if invalid {
 			return reject(false)
 		}
@@ -84,7 +87,7 @@ func (e *executor) Claim(ctx context.Context, r task.ClaimRequest) (task.ClaimRe
 		if p.Version != t.Version || p.ValidUntil.IsZero() || p.ValidUntil.After(r.ValidUntil) || p.ValidUntil.After(grant.Allowance.ExpiresAt) || p.Limit != len(p.Ranges) || p.Limit > 1 {
 			return txqueue.ErrStale
 		}
-		if t.Parallel && len(p.NextReservations) > 0 {
+		if t.Parallel && len(p.NextReservations) > 0 && !t.Mixed {
 			return txqueue.ErrWholePool
 		}
 		c.Reason = p.Reason
@@ -210,6 +213,7 @@ func (e *executor) start(ctx context.Context, t *txqueue.Tx, s protocol.Session,
 		return nil, nil, txqueue.ErrChanged
 	case InvalidRow:
 		if t.Parallel {
+			txqueue.Trace(ctx).Fallback = "invalid_input"
 			return nil, nil, txqueue.ErrWholePool
 		}
 		_, err := e.q.finalize(ctx, t, original, task.InvalidInput)

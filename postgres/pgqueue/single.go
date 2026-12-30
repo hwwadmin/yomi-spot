@@ -56,9 +56,13 @@ func (q *queue) singleRoute(ctx context.Context, t *txqueue.Tx, v *view, source 
 		}
 		read := "SELECT task_id,version,priority,ready_at,deadline,dedup_key,eligible,weight,type_name,input_version,output_version,data FROM rows WHERE ready" + candidateOrder
 		if t.Parallel {
-			// 有序扫描，跳过已被另一领取事务占用的任务。唯一索引和事务快照仍做最终裁决。
-			args = append(args, txqueue.Key(t.Ref))
-			read = "SELECT * FROM (" + read + " OFFSET 0) ordered WHERE pg_try_advisory_xact_lock(hashtextextended(task_id,hashtextextended($" + fmt.Sprint(len(args)) + "::text,0))) LIMIT 1"
+			// 先保留完整的常驻队首，再排除快照开始时正被领取的候选。
+			// CASE 避免为跳过的候选加锁。新出现的竞争仍由原事务锁裁决。
+			args = append(args, txqueue.Key(t.Ref), t.BusyKeys)
+			key := fmt.Sprintf("hashtextextended(task_id,hashtextextended($%d::text,0))", len(args)-1)
+			read = fmt.Sprintf(`SELECT * FROM (%s OFFSET %d) ordered
+				WHERE CASE WHEN %[3]s = ANY($%[4]d::bigint[]) THEN false
+				ELSE pg_try_advisory_xact_lock(%[3]s) END LIMIT 1`, read, t.Protected, key, len(args))
 		} else {
 			read += fmt.Sprintf(" LIMIT %d", limit)
 		}
@@ -68,6 +72,16 @@ func (q *queue) singleRoute(ctx context.Context, t *txqueue.Tx, v *view, source 
 		}
 		defer rows.Close()
 		_, err = q.page(t, rows, v, map[string]bool{})
+		// 缺少保守前缀以外的任务时，整池复核实际常驻空闲量，避免常驻忙碌时闲置竞价。
+		if err == nil && t.Protected > 0 && len(v.ready) == 0 {
+			// 同一快照完全无工作时，无需为了空领锁整池。去掉两个任务锁参数。
+			var anyReady bool
+			if err := t.QueryRowContext(ctx, base+"SELECT EXISTS(SELECT 1 FROM rows WHERE ready)", args[:len(args)-2]...).Scan(&anyReady); err != nil || !anyReady {
+				return err
+			}
+			txqueue.Trace(ctx).Fallback = "resident_prefix"
+			return txqueue.ErrWholePool
+		}
 		return err
 	}
 	// 全量复核需要连接任务元数据。并行哈希可能在候选量增大时耗尽容器共享内存，

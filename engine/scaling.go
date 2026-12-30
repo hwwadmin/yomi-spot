@@ -253,13 +253,7 @@ func planScaling(pool PoolConfig, bindings []ProviderBinding, in planner.Input, 
 		in.DrainBudget = min(in.DrainBudget, l.MaxDrainPerStep)
 	}
 	if p.Limits.MaxPurchasesPerHour > 0 {
-		paid := make(map[string]bool)
-		for _, buy := range st.Purchases {
-			if in.At.Sub(buy.At) < time.Hour {
-				paid[buy.OperationID] = true
-			}
-		}
-		in.CreateBudget = min(in.CreateBudget, max(0, p.Limits.MaxPurchasesPerHour-len(paid)))
+		in.CreateBudget = min(in.CreateBudget, max(0, p.Limits.MaxPurchasesPerHour-purchasesLastHour(st.Purchases, in.At)))
 	}
 	d := planner.Default{}.Plan(in)
 	at := in.Demand.SampledAt
@@ -286,6 +280,17 @@ func planScaling(pool PoolConfig, bindings []ProviderBinding, in planner.Input, 
 		d.Blockers = append(d.Blockers, "scale_in_window")
 	}
 	return d, h, nil
+}
+
+// 与 Inspect 使用同一滚动窗口。采购请求发出前即占用额度，未确认回执也计入。
+func purchasesLastHour(rows []state.Purchase, now time.Time) int {
+	paid := make(map[string]bool)
+	for _, buy := range rows {
+		if now.Sub(buy.At) < time.Hour {
+			paid[buy.OperationID] = true
+		}
+	}
+	return len(paid)
 }
 
 func observeWindow(at, since time.Time, n int, active bool) (time.Time, int) {

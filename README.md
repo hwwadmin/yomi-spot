@@ -2,7 +2,7 @@
 
 **yomi-spot** 是面向竞价节点的 Go SDK。调度引擎嵌入接入方的常驻服务，统一调度节点和 Worker。业务方基于 SDK 提供的 Worker 骨架实现任务处理、参数配置与采集。
 
-**当前进度**　[实施计划](./docs/implementation-plan.md) 中 01–12 和接入优化 14–69 已有实现和测试。两种任务源使用真实 PostgreSQL 验证，腾讯云 CVM 使用离线平台、签名制品和独立 Worker 子进程验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机、平台抢占与释放仍待实测。
+**当前进度**　[实施计划](./docs/implementation-plan.md) 中 01–12 和接入优化 14–85 已有实现和测试。两种任务源使用真实 PostgreSQL 验证，腾讯云 CVM 使用离线平台、签名制品和独立 Worker 子进程验证。步骤 13 的[单台联调入口](./provider/tencent/cvm/integration/README.md)已提供，真实购机、镜像开机、平台抢占与释放仍待实测。
 
 ## SDK 形态
 
@@ -55,11 +55,11 @@
 
 宿主可把 [controlhttp.Handler](./controlhttp/http.go) 挂到已有 HTTPS 服务，向 Worker 注入 `controlhttp.NewClient` 返回的客户端。发布端可用 [deploy.Publish](./deploy/publish.go) 从可执行文件生成签名清单，注入签名器和上传函数。镜像安装任务可调用 [deploy.Install](./deploy/install.go) 验签并安装。监听、身份认证、配置来源、挂载和服务启动由接入方控制。
 
-**升级前请显式执行 `pgqueue.Migrate` 至 007。** [迁移 007](./postgres/pgqueue/migrations/007_management_receipts.sql) 新增管理请求回执。 运行视图增加 `reclaim_pending`，失租后尚未回收的任务不会被算作运行中。已有表的 `Finish` 仅在返回 `Written` 时保留事务内写入。 [迁移 004](./postgres/pgqueue/migrations/004_history.sql) 增加尝试序号、查询索引和空领记录清理时间。已有大表请先在副本验证迁移耗时和锁影响。
+**现有库升级请先执行 `pgqueue.Migrate` 至 009。** [迁移 007](./postgres/pgqueue/migrations/007_management_receipts.sql) 新增管理请求回执。 运行视图增加 `reclaim_pending`，失租后尚未回收的任务不会被算作运行中。已有表的 `Finish` 仅在返回 `Written` 时保留事务内写入。 [迁移 004](./postgres/pgqueue/migrations/004_history.sql) 增加尝试序号、查询索引和空领记录清理时间。已有大表请先在副本验证迁移耗时和锁影响。
 
 ## 已有业务表的双端接入
 
-升级任务库时先执行 `pgqueue.Migrate` 应用[迁移 008](./postgres/pgqueue/migrations/008_claim_lanes.sql)。已有业务表可选择独立额度并行领取和单行写回。启用条件见[任务源](./docs/task-sources.md)，500 个完整 Worker 的测试口径见[持续并发验证](./docs/sustained-load.md)。
+[迁移 009](./postgres/pgqueue/migrations/009_result_expiry.sql) 为内置队列启用按保留期清理过期结果正文。已有业务表可选择独立额度并行领取和单行写回。启用条件见[任务源](./docs/task-sources.md)，500 个动态竞价和混合 Worker 的测试口径见[持续并发验证](./docs/sustained-load.md)。
 
 [导出任务示例](./docs/embedded-integration.md)把同一份表映射交给常驻服务和 Worker。示例包含独立连接池、HTTPS 控制、实际文件产物、批量状态查询入口和故障处理说明。节点宿主可用 [deploy.Bootstrap](./deploy/bootstrap.go) 一次完成引导，启动方式由宿主注入。
 
@@ -68,6 +68,8 @@
 `SetResidentMaintenance` 按常驻身份持久停领，`SetIntent` 只控制当前会话。Worker 可选用 `CreateWorkRoot` 创建缺失目录，通过 `Bindings.Events` 区分处理器完成、提交查证、失权与归还。自定义状态存储可以直接调用 `state.Snapshot.Apply` 合并变更。
 
 控制租约过期后，引擎会重新竞争并恢复快照。竞价实例回收失败时先核实归属再有限重试。宿主可接收 `engine.Dependencies.Events`，并用 `Inspect` 核对受阻的回收操作。事件不落库。
+
+PostgreSQL 控制状态按变更记录写入，旧会话单独归档。**从旧库升级到状态迁移 003 时，先停用同一 schema 的全部旧控制器，释放租约或等租约到期，再执行 `pgstate.Migrate`。** 详见[升级与历史查询](./docs/embedded-integration.md#控制状态升级与会话历史)和[优化前后实测](./docs/control-state-performance.md)。
 
 ## 本地运行
 

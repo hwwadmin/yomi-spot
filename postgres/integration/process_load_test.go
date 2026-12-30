@@ -16,18 +16,36 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/controlhttp"
 	"github.com/hwwadmin/yomi-spot/engine"
+	"github.com/hwwadmin/yomi-spot/internal/testkit"
 	"github.com/hwwadmin/yomi-spot/postgres/pghost"
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue"
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue/tableworker"
 	"github.com/hwwadmin/yomi-spot/protocol"
+	"github.com/hwwadmin/yomi-spot/provider"
 	"github.com/hwwadmin/yomi-spot/task"
 	"github.com/hwwadmin/yomi-spot/worker"
 )
+
+// 测试专用身份通道，仅在回环 HTTPS 服务器上绑定模拟云返回的实例。
+type instanceTransport struct {
+	http.RoundTripper
+	id string
+}
+
+func (tr instanceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	req := r.Clone(r.Context())
+	req.Header.Set("X-Test-Instance", tr.id)
+	return tr.RoundTripper.RoundTrip(req)
+}
+func simulated(id string) protocol.InstanceID {
+	return protocol.InstanceID{Provider: "fake", Account: "test", Region: "local", ID: id}
+}
 
 type processConfig struct {
 	Schema, URL string
@@ -38,6 +56,7 @@ type timings struct {
 	Calls                          map[string][]time.Duration
 	Failures                       map[string]int
 	Committed, Parallel, Conflicts int
+	Revoked, Fallback, Protected   int
 }
 type measuredSource struct {
 	tableworker.Source
@@ -54,6 +73,10 @@ func (s *measuredSource) record(op string, start time.Time, err error, reason ta
 		kind := "other"
 		var state interface{ SQLState() string }
 		switch {
+		case errors.Is(err, protocol.ErrRegisterRequired):
+			kind = "register_required"
+		case errors.Is(err, protocol.ErrUnavailable):
+			kind = "unavailable"
 		case reason == task.GrantInvalid:
 			kind = "grant_invalid"
 		case errors.Is(err, context.Canceled):
@@ -73,11 +96,26 @@ func (s *measuredSource) Claim(ctx context.Context, r task.ClaimRequest) (task.C
 	start := time.Now()
 	var st pgqueue.ClaimStats
 	v, err := s.Source.Claim(pgqueue.MeasureClaim(ctx, &st), r)
+	elapsed := time.Since(start)
 	s.mu.Lock()
 	if !r.LookupOnly {
 		addStages(s.Calls, st)
+		if v.Decision == task.Applied && err == nil && v.Execution != nil {
+			s.Calls["claimed"] = append(s.Calls["claimed"], elapsed)
+			s.Calls["claimed/wait"] = append(s.Calls["claimed/wait"], st.Wait)
+			s.Calls["claimed/outside-wait"] = append(s.Calls["claimed/outside-wait"], elapsed-st.Wait)
+		}
 		if st.Parallel {
 			s.Parallel++
+		}
+		if st.Revoked {
+			s.Revoked++
+		}
+		if st.Fallback != "" {
+			s.Fallback++
+		}
+		if st.Protected > 0 {
+			s.Protected++
 		}
 		s.Conflicts += st.Conflicts
 	}
@@ -99,16 +137,22 @@ func (s *measuredSource) Renew(ctx context.Context, r task.Renewal) (task.Execut
 	start := time.Now()
 	x, d, err := s.Source.Renew(ctx, r)
 	s.record("renew", start, err, "")
+	s.mu.Lock()
+	key := "renew/" + string(d)
+	s.Calls[key] = append(s.Calls[key], time.Since(start))
+	s.mu.Unlock()
 	return x, d, err
 }
 func (s *measuredSource) ResolveCommit(ctx context.Context, id task.ExecutionID) (task.Decision, error) {
 	start := time.Now()
 	d, err := s.Source.ResolveCommit(ctx, id)
 	s.record("resolve", start, err, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := "resolve/" + string(d)
+	s.Calls[key] = append(s.Calls[key], time.Since(start))
 	if d == task.Applied {
-		s.mu.Lock()
 		s.Committed++
-		s.mu.Unlock()
 	}
 	return d, err
 }
@@ -117,10 +161,12 @@ func (s *measuredSource) Commit(ctx context.Context, c task.Completion) (task.De
 	start := time.Now()
 	d, err := s.Source.Commit(ctx, c)
 	s.record("commit", start, err, "")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := "commit/" + string(d)
+	s.Calls[key] = append(s.Calls[key], time.Since(start))
 	if d == task.Applied {
-		s.mu.Lock()
 		s.Committed++
-		s.mu.Unlock()
 	}
 	return d, err
 }
@@ -183,8 +229,16 @@ func TestWorkerProcessChild(t *testing.T) {
 		w := worker.New()
 		runners = append(runners, w)
 		cfg := worker.Config{Pool: pool, Source: protocol.Resident, ResidentID: id, Timing: worker.Timing{HeartbeatInterval: 500 * time.Millisecond, RenewBefore: 2 * time.Second}}
+		binding := worker.Bindings{Config: cfg, Control: ctl, Tasks: m}
+		if !strings.HasPrefix(id, "w-") {
+			binding.Config.Source, binding.Config.ResidentID = protocol.Spot, ""
+			binding.Guest = testkit.Guest{ID: simulated(id)}
+			binding.Control, err = controlhttp.NewClient(c.URL, &http.Client{Transport: instanceTransport{transport, id}})
+			check(t, err)
+		}
+		binding.Control = &measuredControl{Control: binding.Control, source: m}
 		group.Go(func() {
-			if err := w.Run(t.Context(), worker.Bindings{Config: cfg, Control: ctl, Tasks: m}); err != nil {
+			if err := w.Run(t.Context(), binding); err != nil {
 				t.Error(id, err)
 			}
 		})
@@ -205,11 +259,34 @@ func TestWorkerProcessChild(t *testing.T) {
 		})
 	}
 	group.Wait()
+	stats := db.Stats()
+	fmt.Println("pool_stats", stats.MaxOpenConnections, stats.WaitCount, stats.WaitDuration.Nanoseconds(), stats.InUse)
 	for _, m := range sources {
 		data, err := json.Marshal(m.timings)
 		check(t, err)
 		fmt.Println("worker_stats", string(data))
 	}
+}
+
+// 仅阻断隔离测试库中这一代控制器的续租，保留原截止时间和 Worker 的任务租约。
+// 下一代必须等原租约自然到期后才能取得控制权。
+func blockRenewal(t *testing.T, f *fixture) (int64, time.Time) {
+	t.Helper()
+	s := f.state.Schema
+	tx, err := f.state.DB.BeginTx(f.ctx, nil)
+	check(t, err)
+	defer tx.Rollback()
+	var epoch int64
+	var until time.Time
+	check(t, tx.QueryRow("SELECT epoch,expires_at FROM "+s+".pools WHERE namespace=$1 AND pool=$2 FOR UPDATE", pool.Namespace, pool.Name).Scan(&epoch, &until))
+	_, err = tx.Exec("CREATE FUNCTION " + s + ".block_renewal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$")
+	check(t, err)
+	_, err = tx.Exec(fmt.Sprintf(`CREATE TRIGGER block_renewal BEFORE UPDATE OF expires_at ON %[1]s.pools
+ FOR EACH ROW WHEN (OLD.epoch=%[2]d AND NEW.epoch=OLD.epoch AND NEW.expires_at>OLD.expires_at)
+ EXECUTE FUNCTION %[1]s.block_renewal()`, s, epoch))
+	check(t, err)
+	check(t, tx.Commit())
+	return epoch, until
 }
 
 // YOMI_SPOT_PROCESS_LOAD=100000/3/4/100/5m 表示行数/进程数/每进程会话数/就绪百分比/时间。
@@ -229,34 +306,90 @@ func TestWorkerProcessLoad(t *testing.T) {
 	}
 	f := setup(t, true)
 	f.loadQuery()
+	f.scheduler()
 	db := f.b.DB
 	_, err = db.Exec("INSERT INTO "+f.name+"(id,n,eligible) SELECT i::text,i,(i-1)%100<$2 FROM generate_series(1,$1::int)i", n, pct)
 	check(t, err)
 	_, err = db.Exec("CREATE INDEX ON " + f.name + "(id COLLATE \"C\") WHERE eligible AND NOT done; ANALYZE " + f.name)
 	check(t, err)
 	cfg := pghost.Config{Engine: engine.Config{ControllerID: "process", Timing: engine.Timing{ReconcileInterval: time.Second}}, Queue: f.b, State: f.state}
-	cfg.Pool.StartPaused = true
+	residents := procs * each
+	dynamic := os.Getenv("YOMI_SPOT_DYNAMIC_RESIDENTS")
+	var cloud testkit.Cloud
+	if dynamic != "" {
+		_, err = fmt.Sscanf(dynamic, "%d", &residents)
+		check(t, err)
+		if residents < 0 || residents >= procs*each || n/100*pct < procs*each {
+			t.Fatal("invalid dynamic load")
+		}
+		spots := procs*each - residents
+		cfg.Pool.Spot = &engine.SpotConfig{Scaling: engine.ScalingPolicy{MaxSpotNodes: spots, Limits: engine.ScalingLimits{MaxCreatePerStep: 24, MaxPurchasesPerHour: spots}, Windows: engine.ScalingWindows{RequiredSamples: 1}}}
+		cfg.Providers = []engine.ProviderBinding{{Profile: provider.Profile{Scope: provider.Scope{Provider: "fake", Account: "test", Region: "local"}, Candidates: []provider.Candidate{{Key: "cpu", Slots: 1, Zone: "test", MachineType: "test", Bid: provider.Bid{Mode: provider.PlatformDefault}}}}, Provider: &cloud}}
+		cfg.Pool.Claims.ResidentResponseTimeout = 8 * time.Second
+		cfg.Engine.Timing.ReconcileInterval = 2 * time.Second
+	} else {
+		cfg.Pool.StartPaused = true
+	}
 	var ids []string
-	for i := 0; i < procs*each; i++ {
+	for i := 0; i < residents; i++ {
 		id := fmt.Sprintf("w-%d", i)
 		ids = append(ids, id)
 		cfg.Pool.Residents = append(cfg.Pool.Residents, engine.Resident{ID: id, Principal: "test", Capacity: protocol.Capacity{Slots: 1}})
 	}
+	seedProcessHistory(t, f, ids, dynamic)
+	opening := time.Now()
 	ctrl, err := pghost.StartMapped(f.ctx, cfg, f.table, pgqueue.Mapping[int, int]{Definition: def})
 	check(t, err)
-	defer ctrl.Close()
-	handler := controlhttp.Handler(ctrl, func(*http.Request) (protocol.Identity, error) { return protocol.Identity{Principal: "test"}, nil })
+	t.Logf("controller start=%v", time.Since(opening))
+	defer func() { _ = ctrl.Close() }()
+	if dynamic != "" {
+		warming := time.Now()
+		for {
+			v, err := ctrl.Inspect(f.ctx, pool)
+			check(t, err)
+			if len(v.Nodes) == procs*each-residents {
+				if v.Capacity.PurchasesLastHour != len(v.Nodes) || v.Capacity.UnconfirmedCreates != 0 {
+					t.Fatalf("unconfirmed purchases %+v", v.Capacity)
+				}
+				for _, node := range v.Nodes {
+					if node.Instance == nil || *node.Instance != simulated(node.Instance.ID) {
+						t.Fatalf("unconfirmed node %+v", node)
+					}
+					ids = append(ids, node.Instance.ID)
+				}
+				break
+			}
+			if time.Since(warming) > 3*time.Minute {
+				t.Fatalf("cold start nodes=%d blockers=%v", len(v.Nodes), v.Blockers)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		t.Logf("cold start nodes=%d elapsed=%v", cloud.Creates.Load(), time.Since(warming))
+		check(t, ctrl.SetMaintenance(f.ctx, pool, true))
+	}
+	var handler atomic.Value
+	publish := func() {
+		handler.Store(controlhttp.Handler(ctrl, func(r *http.Request) (protocol.Identity, error) {
+			i := protocol.Identity{Principal: "test"}
+			if id := r.Header.Get("X-Test-Instance"); id != "" {
+				instance := simulated(id)
+				i.Instance = &instance
+			}
+			return i, nil
+		}))
+	}
+	publish()
 	var controlMu sync.Mutex
 	controlTimes := map[string][]time.Duration{}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		handler.ServeHTTP(w, r)
+		handler.Load().(http.Handler).ServeHTTP(w, r)
 		controlMu.Lock()
 		controlTimes[r.URL.Path] = append(controlTimes[r.URL.Path], time.Since(start))
 		controlMu.Unlock()
 	}))
 	defer srv.Close()
-	ctx, cancel := context.WithTimeout(f.ctx, duration+60*time.Second)
+	ctx, cancel := context.WithTimeout(f.ctx, duration+120*time.Second)
 	defer cancel()
 	var pipes []io.WriteCloser
 	logs := make([]bytes.Buffer, procs)
@@ -280,6 +413,9 @@ func TestWorkerProcessLoad(t *testing.T) {
 	}
 	registered := time.Now()
 	wait := 9 * time.Second
+	if dynamic != "" {
+		wait = time.Minute
+	}
 	if arg := os.Getenv("YOMI_SPOT_REGISTER_TIMEOUT"); arg != "" {
 		wait, err = time.ParseDuration(arg)
 		check(t, err)
@@ -317,11 +453,40 @@ func TestWorkerProcessLoad(t *testing.T) {
 	window := time.NewTicker(30 * time.Second)
 	defer window.Stop()
 	previous := 0
+	var restart <-chan time.Time
+	fault := os.Getenv("YOMI_SPOT_RESTART")
+	if fault != "" && fault != "0" {
+		if dynamic == "" || duration < 30*time.Second || fault != "1" && fault != "lease" || fault == "lease" && duration < 90*time.Second {
+			t.Fatal("restart requires dynamic load, 1 for >=30s or lease for >=90s")
+		}
+		restart = time.After(duration / 2)
+	}
+	var beforeRestart int
+	var blockedEpoch int64
+	var leaseUntil time.Time
 running:
 	for {
 		select {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
+		case <-restart:
+			check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM "+f.name+" WHERE done").Scan(&beforeRestart))
+			if beforeRestart == 0 || beforeRestart >= n/100*pct {
+				t.Fatal("restart without live workload")
+			}
+			if fault == "lease" {
+				blockedEpoch, leaseUntil = blockRenewal(t, f)
+				t.Logf("blocked renewal after %d commits, epoch=%d remaining=%s", beforeRestart, blockedEpoch, time.Until(leaseUntil))
+				continue
+			}
+			cut := time.Now()
+			check(t, ctrl.Close())
+			cfg.Engine.ControllerID = "replacement"
+			next, err := pghost.StartMapped(f.ctx, cfg, f.table, pgqueue.Mapping[int, int]{Definition: def})
+			check(t, err)
+			ctrl = next
+			publish()
+			t.Logf("restarted after %d commits, control outage=%s", beforeRestart, time.Since(cut))
 		case <-until.C:
 			break running
 		case <-window.C:
@@ -341,12 +506,32 @@ running:
 	processes.Wait()
 	elapsed := time.Since(start)
 	t.Logf("drain=%v", time.Since(drain))
+	var epoch, revision int64
+	check(t, db.QueryRow("SELECT epoch,revision FROM "+f.state.Schema+".pools WHERE namespace=$1 AND pool=$2", pool.Namespace, pool.Name).Scan(&epoch, &revision))
+	t.Logf("controller epoch=%d revision=%d", epoch, revision)
 	var samples, active, confirmed, parallel, conflicts int
+	var revoked, fallback, protected int
+	var pools, maxConnections int
+	var waits, waitNS int64
 	var distribution []int
 	failures := map[string]int{}
 	calls := map[string][]time.Duration{}
 	for i := range logs {
 		for _, line := range strings.Split(logs[i].String(), "\n") {
+			if data, ok := strings.CutPrefix(line, "pool_stats "); ok {
+				var connections, inUse int
+				var count, ns int64
+				_, err := fmt.Sscan(data, &connections, &count, &ns, &inUse)
+				check(t, err)
+				t.Logf("drained child=%d in_use=%d waits=%d cumulative=%v", i, inUse, count, time.Duration(ns))
+				if inUse != 0 {
+					t.Errorf("child %d connections in use after drain %d", i, inUse)
+				}
+				pools++
+				maxConnections += connections
+				waits += count
+				waitNS += ns
+			}
 			if data, ok := strings.CutPrefix(line, "worker_stats "); ok {
 				var st timings
 				check(t, json.Unmarshal([]byte(data), &st))
@@ -361,6 +546,9 @@ running:
 				confirmed += st.Committed
 				parallel += st.Parallel
 				conflicts += st.Conflicts
+				revoked += st.Revoked
+				fallback += st.Fallback
+				protected += st.Protected
 				for op, d := range st.Calls {
 					calls[op] = append(calls[op], d...)
 				}
@@ -375,7 +563,11 @@ running:
 	if len(calls["/register"]) < len(ids) || len(calls["/heartbeat"]) < len(ids) || len(calls["/leave"]) < len(ids) {
 		t.Fatal("incomplete worker lifecycle")
 	}
-	t.Logf("parallel=%d conflicts=%d", parallel, conflicts)
+	if pools != procs {
+		t.Fatal("missing connection statistics")
+	}
+	t.Logf("worker pools=%d total limit=%d waits=%d cumulative wait=%v", pools, maxConnections, waits, time.Duration(waitNS))
+	t.Logf("parallel=%d conflicts=%d revoked=%d fallback=%d protected=%d", parallel, conflicts, revoked, fallback, protected)
 	slices.Sort(distribution)
 	if n := len(distribution); n > 0 {
 		t.Logf("per-worker commits min=%d p50=%d max=%d", distribution[0], distribution[n/2], distribution[n-1])
@@ -384,10 +576,47 @@ running:
 		slices.Sort(d)
 		t.Logf("%s n=%d p50=%v p95=%v p99=%v max=%v", op, len(d), d[(len(d)-1)/2], d[(len(d)*95-1)/100], d[(len(d)*99-1)/100], d[len(d)-1])
 	}
+	logProcessTail(t, calls)
 	var done, bad, unique, live, submitted, lost int
 	check(t, db.QueryRow("SELECT count(*) FILTER(WHERE done),count(*) FILTER(WHERE done AND (NOT eligible OR writes<>1 OR answer IS DISTINCT FROM n) OR NOT done AND writes<>0),count(DISTINCT attempt) FROM "+f.name).Scan(&done, &bad, &unique))
 	check(t, db.QueryRow("SELECT count(*) FILTER(WHERE active),count(*) FILTER(WHERE data#>>'{End,Reason}'='submitted'),count(*) FILTER(WHERE data#>>'{End,Reason}'='lost') FROM "+f.b.Schema+".attempts").Scan(&live, &submitted, &lost))
 	t.Logf("load=%s elapsed=%v sessions=%d active=%d calls_with_error=%v lost=%d confirmed=%d done=%d rate=%.2f/s distinct=%d live=%d invalid=%d submitted=%d", spec, elapsed, samples, active, failures, lost, confirmed, done, float64(done)/elapsed.Seconds(), unique, live, bad, submitted)
+	if dynamic != "" {
+		if f.table.ParallelClaims && (parallel == 0 || residents > 0 && protected == 0) || int(cloud.Creates.Load()) != len(ids)-residents {
+			t.Fatal("dynamic path / purchase mismatch")
+		}
+		v, err := ctrl.Inspect(ctx, pool)
+		check(t, err)
+		if v.Capacity.PurchasesLastHour != len(ids)-residents || v.Capacity.AllocatedSpotNodes != len(ids)-residents {
+			t.Fatal("unexpected inventory after drain", v.Capacity)
+		}
+		if beforeRestart > 0 && (done <= beforeRestart || len(calls["/register"]) < 2*len(ids)) {
+			t.Fatal("incomplete recovery")
+		}
+		if fault == "lease" {
+			var epoch int64
+			var expired bool
+			check(t, f.state.DB.QueryRow("SELECT epoch,clock_timestamp()>=$3 FROM "+f.state.Schema+".pools WHERE namespace=$1 AND pool=$2", pool.Namespace, pool.Name, leaseUntil).Scan(&epoch, &expired))
+			if !expired || epoch != blockedEpoch+1 {
+				t.Fatal("expected one new epoch after expiration", epoch, expired)
+			}
+			t.Logf("reacquired controller epoch=%d", epoch)
+		}
+		var workers, spot, resident int
+		check(t, db.QueryRow("SELECT count(DISTINCT data#>>'{Execution,ID,Session,Worker,ID}'),count(*) FILTER(WHERE data#>>'{Execution,ID,Session,Worker,Source}'=$1),count(*) FILTER(WHERE data#>>'{Execution,ID,Session,Worker,Source}'=$2) FROM "+f.b.Schema+".attempts WHERE data#>>'{End,Reason}'='submitted'", protocol.Spot, protocol.Resident).Scan(&workers, &spot, &resident))
+		if beforeRestart > 0 {
+			var recovered, nextCommits int
+			check(t, db.QueryRow("SELECT count(DISTINCT data#>>'{Execution,ID,Session,Worker,ID}'),count(*) FROM "+f.b.Schema+".attempts WHERE data#>>'{End,Reason}'='submitted' AND (data#>>'{Execution,ID,Session,Generation}')::int>1").Scan(&recovered, &nextCommits))
+			t.Logf("recovered submitters=%d commits since fault injection=%d new generation commits=%d", recovered, done-beforeRestart, nextCommits)
+			if recovered != len(ids) {
+				t.Fatal("not all workers committed under new authority")
+			}
+		}
+		t.Logf("dynamic workers=%d spot=%d resident=%d", workers, spot, resident)
+		if workers != len(ids) || spot == 0 || residents > 0 && resident == 0 || spot+resident != done {
+			t.Fatal("missing dynamic results")
+		}
+	}
 	f.checkLoadLedger()
 	demand, err := f.q.Demand.Sample(ctx, task.SampleRequest{Queue: f.routing.Queue, SampleID: "drained"})
 	check(t, err)

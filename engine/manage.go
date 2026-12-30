@@ -202,6 +202,16 @@ func (p *pool) view() PoolView {
 	v := PoolView{Pool: p.lease.Pool, QueueScope: p.snapshot.QueueScope, QueueOperationID: p.snapshot.QueueOperationID, Revision: p.snapshot.Revision,
 		ObservedAt: at, ScalingPaused: p.snapshot.Pause.Scaling, ClaimsPaused: p.snapshot.Pause.Claims, Blockers: slices.Clone(p.blockers)}
 	cap := &v.Capacity
+	cap.PurchasesLastHour = purchasesLastHour(p.snapshot.Purchases, at)
+	if spot := p.config.Spot; spot != nil {
+		cap.MaxSpotNodes = spot.Scaling.MaxSpotNodes
+		cap.MaxPurchasesPerHour = spot.Scaling.Limits.MaxPurchasesPerHour
+	}
+	for _, n := range p.snapshot.Notifications {
+		if n.DeliveredAt.IsZero() {
+			cap.RecoveryPending++
+		}
+	}
 	cap.ResidentRegistered = len(p.config.Residents)
 	if p.estimate != nil {
 		copy := *p.estimate
@@ -269,6 +279,12 @@ func (p *pool) view() PoolView {
 		nv := p.nodeView(n)
 		if n.Phase != state.Ended {
 			cap.AllocatedSpotNodes++
+			switch n.Phase {
+			case state.Creating, state.Reserved:
+				cap.UnconfirmedCreates++
+			case state.Terminating:
+				cap.TerminationsPending++
+			}
 		}
 		if n.Phase == state.Creating || n.Phase == state.Reserved || n.Phase == state.Deploying {
 			cap.PendingSlots += n.ReservedSlots

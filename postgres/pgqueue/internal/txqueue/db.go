@@ -35,8 +35,13 @@ type DB struct {
 type Tx struct {
 	Loading bool
 	*sql.Tx
+	BusyKeys     string // 本次可重复读快照开始时已被抢占的候选锁键，PostgreSQL bigint[] 文本。
 	writing      bool
 	Parallel     bool
+	Mixed        bool
+	HasLanes     bool
+	Revoked      bool
+	Protected    int
 	held         []Attempt
 	lookup       []byte
 	invalid      bool
@@ -125,7 +130,7 @@ func (db DB) Bind(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, write bo
 	t.Allocation.Queue = q
 	t.Version = strconv.FormatInt(version, 10)
 	if write && db.Kind == "table" {
-		if _, err = t.ExecContext(ctx, "SELECT revision FROM "+db.Schema+".claim_lanes WHERE pool=$1 FOR SHARE", t.Key); err != nil {
+		if err = t.lockLanes(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -232,11 +237,12 @@ func (db DB) RunClaim(ctx context.Context, q protocol.QueueRef, r task.ClaimRequ
 	stats := Trace(ctx)
 	if db.Parallel {
 		start := time.Now()
-		release, err := takeLane(ctx, q)
+		release, err := takeLane(ctx, laneKey{queue: q, source: r.Session.Worker.Source, lookup: r.LookupOnly})
 		stats.Wait += time.Since(start)
 		if err != nil {
 			return RolledBack, err
 		}
+		defer release()
 		status, err := db.retry(ctx, AllocateLane, func(ctx context.Context, tx *sql.Tx) (bool, error) {
 			start := time.Now()
 			t, err := db.bindLane(ctx, tx, q, r)
@@ -244,15 +250,18 @@ func (db DB) RunClaim(ctx context.Context, q protocol.QueueRef, r task.ClaimRequ
 			if err != nil {
 				return false, err
 			}
-			stats.Parallel = true
+			stats.Parallel, stats.Revoked, stats.Protected = !t.Revoked, t.Revoked, t.Protected
 			err = fn(ctx, t)
 			return t.Loading, err
 		})
-		release()
+		// 整池回退仍占本地名额，避免已排队的过期快照挤占常驻和控制写入。
 		if !errors.Is(err, ErrWholePool) {
 			return status, err
 		}
 		stats.Parallel = false
+		if stats.Fallback == "" {
+			stats.Fallback = "shared_quota"
+		}
 	}
 	start := time.Now()
 	release, err := (writerKey{queue: q, claim: true}).acquire(ctx)
@@ -297,11 +306,6 @@ func (db DB) bindClaim(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, cac
 		return nil, lockError(err)
 	}
 	t.At = t.At.UTC()
-	if db.Kind == "table" {
-		if _, err = t.ExecContext(ctx, "SELECT revision FROM "+db.Schema+".claim_lanes WHERE pool=$1 FOR SHARE", t.Key); err != nil {
-			return nil, err
-		}
-	}
 	if a == nil {
 		t.Allocation = old.Clone()
 	} else {
@@ -320,6 +324,11 @@ func (db DB) bindClaim(ctx context.Context, tx *sql.Tx, q protocol.QueueRef, cac
 	if err = json.Unmarshal(p, &t.Progress); err != nil {
 		return nil, err
 	}
+	if db.Kind == "table" {
+		if err = t.lockLanes(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return t, nil
 }
 
@@ -333,7 +342,7 @@ func (db DB) Run(ctx context.Context, q protocol.QueueRef, write bool, fn func(c
 	})
 }
 
-// 纯执行记录更新限定为同一任务，持有排他任务锁。除续期外还持有共享池锁。
+// 纯执行记录更新限定为同一任务，持有排他任务锁。续期和提交查证无需共享池锁。
 // 默认 Finish、共享分配和管理写入使用 Serializable。独立单行写回须由宿主明确声明。
 type Access int
 
@@ -344,6 +353,7 @@ const (
 	SubmitResult
 	AllocateLane
 	FinishRow
+	ResolveResult
 )
 
 // 只对 SDK 自己的 NOWAIT 语句处理锁忙。业务 SQL 的锁超时按原错误传播。
@@ -377,7 +387,10 @@ func (db DB) Execution(ctx context.Context, q protocol.QueueRef, id task.Executi
 		}
 		defer release()
 	}
-	if write && access != RenewLease {
+	// 查证与续租均只需串行访问原任务。控制锁阻塞提交时，查证必须仍能
+	// 持有任务行锁核对历史决定，让尚未提交的执行有机会在租期内续租。
+	needsControl := write && access != RenewLease && access != ResolveResult
+	if needsControl {
 		release, err := (writerKey{queue: q}).enter(ctx, true)
 		if err != nil {
 			return RolledBack, err
@@ -389,7 +402,7 @@ func (db DB) Execution(ctx context.Context, q protocol.QueueRef, id task.Executi
 	}
 	return db.retry(ctx, access, func(ctx context.Context, tx *sql.Tx) (bool, error) {
 		t := &Tx{Tx: tx, Schema: db.Schema, Ref: q, Key: Key(q.Pool)}
-		if db.Parallel && write && access != RenewLease {
+		if db.Parallel && needsControl {
 			if err := shared(ctx, tx, q); err != nil {
 				return false, err
 			}
@@ -404,8 +417,7 @@ func (db DB) Execution(ctx context.Context, q protocol.QueueRef, id task.Executi
 			// 只锁当前任务，不读取控制行中的授权文档，不更新池版本。
 			t.locked = &lockedExecution{id: id}
 			query = "SELECT clock_timestamp(),j.data,a.data,a.token FROM " + db.Schema + ".queue_identity i JOIN " + db.Schema + ".control c ON c.pool=$1 JOIN " + db.Schema + ".jobs j ON j.pool=c.pool AND j.task_id=$4 LEFT JOIN " + db.Schema + ".attempts a ON a.pool=j.pool AND a.task_id=j.task_id AND a.id=$5 WHERE i.scope=$2 AND c.kind=$3 FOR UPDATE OF j"
-			// 续期只延长仍有效的同一执行，允许与其他任务的领取并行。过期判断在 Active 中复核。
-			if access != RenewLease {
+			if needsControl {
 				query += " FOR SHARE OF c"
 			}
 			args = append(args, id.TaskID, id.AttemptID)
@@ -474,6 +486,10 @@ func (db DB) retry(ctx context.Context, access Access, fn func(context.Context, 
 		// 池锁忙时单次等待不超过 17ms，避免少数进程反复错过短暂的空窗。
 		backoff := min(tries, 7)
 		if access == AllocateLane && calls == 0 {
+			// 首次冲突尚未调用 Load，立即换新快照。持续冲突仍有抖动退避。
+			if tries == 0 {
+				continue
+			}
 			// 已释放的候选锁和过期行快照必须重新选取，长退避会占住有限的并发名额。
 			backoff = min(backoff, 2)
 		} else if calls == 0 && errors.Is(err, ErrChanged) {
@@ -495,11 +511,22 @@ func (db DB) once(ctx context.Context, access Access, fn func(context.Context, *
 	}
 	st, _ := ctx.Value(traceKey{}).(*Stats)
 	start := time.Now()
-	begin := db.Conn.BeginTx
-	if db.pinned != nil {
-		begin = db.pinned.BeginTx
+	// 取消时 database/sql 可能已在后台回滚，Tx.Rollback 返回 ErrTxDone
+	// 并不表示驱动已经退出。显式借用连接，Close 在事务操作结束后才归还。
+	// 已持有会话锁的连接由 pin 负责解锁和归还。
+	conn := db.pinned
+	if conn == nil {
+		var err error
+		conn, err = db.Conn.Conn(ctx)
+		if err != nil {
+			if st != nil {
+				st.Begin += time.Since(start)
+			}
+			return RolledBack, err
+		}
+		defer conn.Close()
 	}
-	tx, err := begin(ctx, &sql.TxOptions{Isolation: level, ReadOnly: access == Observe})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: level, ReadOnly: access == Observe})
 	if st != nil {
 		st.Begin += time.Since(start)
 	}

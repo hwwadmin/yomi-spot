@@ -217,3 +217,56 @@ func TestBidAndBindingExpiry(t *testing.T) {
 		t.Fatal(d, err)
 	}
 }
+
+func TestStableGrantBudgetAndInventory(t *testing.T) {
+	r := protocol.Route{Queue: "q"}
+	demand := []protocol.RouteUsage{{Route: r, Slots: 10000}}
+	g := task.Grant{Session: protocol.Session{Worker: protocol.WorkerID{Source: protocol.Spot}}, Allowance: protocol.Allowance{Capacity: protocol.Capacity{Routes: []protocol.Route{r}, Slots: 2}, Quota: 2, RouteQuotas: []protocol.RouteUsage{{Route: r, Slots: 2}}}}
+	a := task.Allocation{SpotQuota: 10000, RouteQuotas: demand, Grants: []task.Grant{g}}
+	boundGrants(&a)
+	if a.SpotQuota != 2 || a.RouteQuotas[0].Slots != 2 || demand[0].Slots != 10000 {
+		t.Fatal(a, demand)
+	}
+	a.SpotQuota = 1
+	a.RouteQuotas[0].Slots = 1
+	boundGrants(&a)
+	if a.SpotQuota != 1 {
+		t.Fatal("raised ceiling")
+	}
+	now := time.Now()
+	p := pool{config: PoolConfig{Spot: &SpotConfig{Scaling: ScalingPolicy{MaxSpotNodes: 3, Limits: ScalingLimits{MaxPurchasesPerHour: 2}}}}, snapshot: state.Snapshot{
+		Nodes:         []state.Node{{Phase: state.Creating}, {Phase: state.Terminating}, {Phase: state.Ended}},
+		Purchases:     []state.Purchase{{OperationID: "recent", At: now}, {OperationID: "recent", At: now}, {OperationID: "old", At: now.Add(-time.Hour)}},
+		Notifications: []state.Notification{{}, {DeliveredAt: now}},
+	}}
+	v := p.view().Capacity
+	if v.UnconfirmedCreates != 1 || v.TerminationsPending != 1 || v.AllocatedSpotNodes != 2 || v.PurchasesLastHour != 1 || v.MaxPurchasesPerHour != 2 || v.RecoveryPending != 1 {
+		t.Fatal(v)
+	}
+}
+
+func TestGrantRenewalKeepsSafetyMargin(t *testing.T) {
+	now := time.Now()
+	p := pool{policy: Timing{ReconcileInterval: time.Second, PermitDuration: 15 * time.Second, HeartbeatTimeout: 20 * time.Second}, lease: state.Lease{ExpiresAt: now.Add(time.Minute)}}
+	m := member{intent: protocol.Run, maximum: protocol.Capacity{Slots: 1}, capacity: protocol.Capacity{Slots: 1}, heartbeatInterval: time.Second}
+	m.ID.Worker.Source = protocol.Resident
+	m.ReceivedAt = now
+	m.Latest = &protocol.Heartbeat{Phase: protocol.Ready}
+	m.Issued = p.desired(&m, planner.Decision{})
+	if m.Issued.Permit == nil {
+		t.Fatal("no initial permit")
+	}
+	m.Issued.Permit.ExpiresAt = now.Add(6 * time.Second)
+	if c := p.desired(&m, planner.Decision{}); c.Version != m.Issued.Version {
+		t.Fatal("unnecessary refresh")
+	}
+	m.heartbeatInterval = 5 * time.Second
+	if c := p.desired(&m, planner.Decision{}); c.Version == m.Issued.Version {
+		t.Fatal("delayed slow heartbeat")
+	}
+	m.heartbeatInterval = time.Second
+	m.capacity.Slots = 2
+	if c := p.desired(&m, planner.Decision{}); c.Version == m.Issued.Version || c.Permit.Quota != 2 {
+		t.Fatal("deferred change")
+	}
+}

@@ -39,8 +39,17 @@ func TestMigrationFromFirstVersion(t *testing.T) {
 			b := pgqueue.Binding{DB: db, Schema: s}
 			scope, err := pgqueue.Scope(ctx, b)
 			check(t, err)
+			_, err = db.Exec("INSERT INTO " + s + `.jobs(pool,task_id,data,terminal,output) VALUES
+ ('pool','expiring','{"ResultRetention":1,"ResultUntil":"2020-01-01T00:00:00Z"}',true,'a'),
+ ('pool','permanent','{"ResultRetention":0,"ResultUntil":"0001-01-01T00:00:00Z"}',true,'b')`)
+			check(t, err)
 			for range 2 {
 				check(t, pgqueue.Migrate(ctx, b))
+			}
+			var retained, expiring int
+			check(t, db.QueryRow("SELECT count(output), count(*) FILTER(WHERE result_expires_at<'2021-01-01' AND task_id='expiring') FROM "+s+".jobs WHERE task_id='expiring' OR result_expires_at IS NULL").Scan(&retained, &expiring))
+			if retained != 2 || expiring != 1 {
+				t.Fatal("result expiry migration", retained, expiring)
 			}
 			after, err := pgqueue.Scope(ctx, b)
 			check(t, err)

@@ -147,7 +147,13 @@ func (p *pool) desired(m *member, d planner.Decision) protocol.Command {
 		if c.Permit == nil && old.Permit == nil {
 			return old
 		}
-		if old.Permit != nil && c.Permit != nil && time.Until(old.Permit.ExpiresAt) > p.policy.PermitDuration/2 {
+		// 短心跳可推迟纯续期换版，至少留出两个复核及心跳周期。
+		// 慢心跳沿用原半周期阈值。任何实际容量变化仍立即换版。
+		margin := p.policy.PermitDuration / 2
+		if period := max(m.heartbeatInterval, p.policy.ReconcileInterval); period < margin/2 {
+			margin = max(p.policy.PermitDuration/3, 2*period)
+		}
+		if old.Permit != nil && c.Permit != nil && time.Until(old.Permit.ExpiresAt) > margin {
 			c.Permit.ExpiresAt = old.Permit.ExpiresAt
 			c.Permit.GrantVersion = old.Permit.GrantVersion
 			if reflect.DeepEqual(c.Permit, old.Permit) {
@@ -179,6 +185,33 @@ func (p *pool) install(ctx context.Context, a task.Allocation, conditions []task
 	}
 	p.allocation = a
 	return receipt, nil
+}
+
+// 单路由授权的可用总额不大于所有竞价许可之和。只发布实际能用的上限，
+// 防止大积压每减少一条就换整池版本。旧执行仍从额度中扣除，直到回收或确认停领。
+func boundGrants(a *task.Allocation) {
+	if len(a.RouteQuotas) != 1 || a.RouteQuotas[0].Slots != a.SpotQuota {
+		return
+	}
+	remaining := a.SpotQuota
+	for _, g := range a.Grants {
+		if g.Session.Worker.Source != protocol.Spot {
+			continue
+		}
+		p := g.Allowance
+		if p.Quota == 0 {
+			continue
+		}
+		if len(p.Capacity.Routes) != 1 || p.Capacity.Routes[0] != a.RouteQuotas[0].Route || len(p.RouteQuotas) != 1 || p.RouteQuotas[0].Route != a.RouteQuotas[0].Route || p.RouteQuotas[0].Slots != p.Quota || p.Quota > remaining || p.Quota < 0 {
+			return
+		}
+		remaining -= p.Quota
+	}
+	if remaining > 0 {
+		a.SpotQuota -= remaining
+		a.RouteQuotas = slices.Clone(a.RouteQuotas)
+		a.RouteQuotas[0].Slots = a.SpotQuota
+	}
 }
 
 func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
@@ -216,6 +249,7 @@ func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
 		commands[m.ID] = c
 	}
 	if p.deps.Queue.Admission != nil {
+		boundGrants(&a)
 		if unknown > 0 || !reflect.DeepEqual(a, p.allocation) {
 			a.ID = next
 		}
@@ -276,7 +310,10 @@ func estimate(d planner.Decision) *Estimate {
 		RouteQuotas: slices.Clone(d.RouteQuotas), MissingByRoute: slices.Clone(d.MissingByRoute)}
 }
 
-func (p *pool) schedule(ctx context.Context) error {
+func (p *pool) schedule(ctx context.Context, freezeCloud bool) error {
+	if p.fenced || !time.Now().Before(p.lease.ExpiresAt) {
+		return errOwnership
+	}
 	// 纯常驻池不采购。无需为了计算恒为零的采购量读取业务表。
 	if p.config.Spot == nil {
 		p.blockers = nil
@@ -286,7 +323,7 @@ func (p *pool) schedule(ctx context.Context) error {
 	if err != nil {
 		return errSample
 	}
-	if p.snapshot.Pause.Scaling || p.snapshot.Pause.Claims || p.freezeCloud {
+	if p.snapshot.Pause.Scaling || p.snapshot.Pause.Claims || freezeCloud {
 		d.Create, d.Drain, d.Resume, d.Recycle = nil, nil, nil, nil
 		h = p.snapshot.Scaling
 	}
@@ -307,6 +344,11 @@ func (p *pool) schedule(ctx context.Context) error {
 	}
 	if len(d.Drain) > 0 {
 		h.LastScaleInAt = time.Now()
+	}
+	if len(d.Create)+len(d.Recycle) > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, p.backgroundBudget())
+		defer cancel()
 	}
 	for _, c := range d.Create {
 		if err = p.create(ctx, c); err != nil {

@@ -77,12 +77,16 @@ func (p *pool) recordObservation(ctx context.Context, c state.Change) error {
 func (p *pool) reconcile(ctx context.Context) error {
 	var pending error
 	budget := p.rolloutBudget()
+	// 同一轮只合并已绑定、未结束实例的普通观测。释放、异常与外部写入仍单独确认。
+	var observations state.Change
 	for _, n := range p.snapshot.Nodes {
+		if p.fenced || ctx.Err() != nil {
+			return errOwnership
+		}
 		if n.Phase == state.Ended {
 			id := protocol.WorkerID{Pool: n.Owner.Pool, ID: n.Owner.NodeID, Source: protocol.Spot}
 			if m := p.members[id]; m == nil || time.Since(m.ReceivedAt) >= p.policy.HeartbeatTimeout {
 				delete(p.members, id)
-				delete(p.boots, id)
 			}
 			continue
 		}
@@ -149,11 +153,24 @@ func (p *pool) reconcile(ctx context.Context) error {
 		if n.Instance != nil && got.Phase == n.Phase && got.Observed == n.Observed && op.Status == c.Operations[0].Status {
 			continue
 		}
+		if n.Instance != nil && got.Phase == n.Phase && got.Phase != state.Ended {
+			observations.Nodes = append(observations.Nodes, got)
+			observations.Operations = append(observations.Operations, c.Operations...)
+			continue
+		}
 		if err = p.recordObservation(ctx, c); err != nil {
 			return err
 		}
 	}
+	if len(observations.Nodes) > 0 {
+		if err := p.commit(ctx, observations); err != nil {
+			return err
+		}
+	}
 	for _, note := range p.snapshot.Notifications {
+		if p.fenced || ctx.Err() != nil {
+			return errOwnership
+		}
 		if !note.DeliveredAt.IsZero() || time.Now().Before(note.RetryAt) {
 			continue
 		}

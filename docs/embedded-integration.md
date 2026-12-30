@@ -40,6 +40,16 @@
 
 [管理联调](../postgres/integration/host_test.go)覆盖 HTTPS 路由、两种任务源、控制端和 Worker 重启。自定义管理实现需支持新增的 `SetResidentMaintenance`。自有状态存储可直接复用 [Snapshot.Apply](../state/change.go)，在同一次事务中先核对租约、队列范围、池和预期修订号，再合并变更、递增修订号并保存快照和事件。[历史清理规则](../state/history.go)随快照合并执行。单机维护按 ID 增量更新，池级暂停独立保存。配置和密钥仍由宿主注入。
 
+### 控制状态升级与会话历史
+
+1. 升级已有库前，备份状态库并停用共用该 schema 的旧控制器，确保它们不会重新竞争租约。释放所有控制租约或等它们自然到期。新装空库可直接迁移。
+2. 通过 `pgstate.Migrate` 执行 [003](../postgres/pgstate/migrations/003_incremental.sql)。迁移锁定池表，将旧快照的明细拆分到 `pool_records`，保留修订号、租约代次、提交标识和原有记录顺序。若存在有效租约，整个迁移事务回滚，待租约释放后可重试。为大库预留回填时间和额外磁盘空间。
+3. 确认迁移成功，再用新控制器调用 `pgstate.Open`。新旧库格式不兼容，不能混跑。成功后如需回退到旧程序，需恢复匹配的状态库并先核对升级后产生的任务和云端操作。
+
+通过 `archive, ok := store.(state.SessionArchive)` 取得[可选的历史接口](../state/store.go)。检查 `ok` 后调用 `archive.ArchivedSessions(ctx, pool, 0, 100)`，下一页把第三个参数换成上页的 `Next`，为零时结束。每页 1–500 条，按原登记顺序倒序，`ArchivedAt` 为归档时间。历史长期保留在同库，未配置自动删除。原队列仍有执行时，队列切换会被拒绝。
+
+常驻 Worker 的新代替换旧代时触发归档，最新一代即使已离开也保留在运行快照。竞价会话随结束节点安全清理时归档，关闭 `EndedNodeRetention` 时仍保留在运行快照。自有存储默认保留全部常驻代次。若包装 `pgstate.Open` 的返回值，须同时转发 `state.SessionArchive` 的两个方法，否则引擎无法核实旧 BootID 或历史占用时会拒绝对应操作。
+
 ### 常驻与竞价并用
 
 常驻服务持续运行。仅使用常驻时，配置 `Residents`，省略 `Spot`。从零扩容时，保留 `Spot`、`Providers` 和调度端采样，允许常驻列表为空。两者同时启用时，SDK 按可用能力预留常驻空槽。两种 Worker 复用相同定义与业务回调。
@@ -94,7 +104,7 @@ prepared = next
 
 ### 发布、停机与迁移
 
-1. 发布前显式执行两组迁移，任务库升级至 007。用 `pgqueue.Preflight(ctx, cfg.Queue, table)` 只读校验迁移记录和当前全部候选。先停旧领取及采购，确认旧执行权、原有业务写入和云实例处置情况。只把需要保留失败次数、退避或历史终态的任务交给 Adopt。普通待执行行由 List 直接发现。
+1. 发布前显式执行两组迁移，任务库升级至 009。用 `pgqueue.Preflight(ctx, cfg.Queue, table)` 只读校验迁移记录和当前全部候选。先停旧领取及采购，确认旧执行权、原有业务写入和云实例处置情况。只把需要保留失败次数、退避或历史终态的任务交给 Adopt。普通待执行行由 List 直接发现。
 2. 新服务以 StartPaused 首次挂载，更新后台列表、批量操作和旧补偿脚本。业务行处于 pending 时仍可能已经被领取。按执行状态筛选须先使用 task_runtime 关联查询，再分页。零常驻项目将领域依赖的修复任务放到常驻服务，保证冷启动之前也能产生就绪任务。
 3. 同一套 [WorkerBindings](../postgres/examples/embedded/worker.go) 接收常驻身份或竞价 Guest 和构建信息。仅使用宿主退出上下文时，示例 `RunWorker` 通过 `worker.RunManaged` 给出 30 秒排空时间。需主动控制时保留 Worker 句柄，计划内停机先调用 Shutdown，等待 Run 返回后再释放连接。新版本获得自己的启动身份。先恢复领取和自检，检查 Preview，再开放采购。回退时反向停领、排空、同步事实，再切换消费者。
 4. 文件写到独立尝试目录，在 Finish 同一事务条件写入引用和审计。参见[写回失败与输入版本变化](../postgres/integration/publication_test.go)。未引用文件可能留在存储中，按业务保留策略核实后再清理。删除输入前先关闭重开入口，确认取消和外部访问均已结束。
@@ -136,3 +146,26 @@ go test -run '^$' -bench BenchmarkMappedSample -benchtime=5x -benchmem ./postgre
 腾讯云可通过 [cvm.Bind](../provider/tencent/cvm/binding.go) 传入一个账号地域、由宿主注入认证材料或客户端的配置，以及每种机型的 `Machine{Candidate, Template}`。返回的绑定直接放入 `pghost.Config.Providers`。不能再同时指定 Templates。异构机型通过绑定的 Workloads 明确各自路由。静态校验不访问云端，临时凭据的到期时间传递给引擎。镜像、制品、实例角色和认证通道仍由宿主准备。
 
 接管前停止旧消费者并清空执行权。以小批次开启可串行化事务，调用 `AdoptBatchTx` 后在同一事务核对并更新对应业务行。任一行冲突须回滚整批。重复提交相同状态只在第一轮尚未尝试时接受。旧凭据和租约不会导入。
+
+## 动态竞价与混合池的运维检查
+
+接入普通已有表时仍然使用 List、Load、Finish。只有满足[单路由并发条件](./task-sources.md#步骤-7085-的升级和边界)后，再在共享表定义上调用 `table = table.WithParallelClaims()`。跨行写回、跨表校验或有额外触发器的 Finish 保持默认隔离级别。内置 PostgreSQL 队列不需要这项配置。
+
+### 连接和事务
+
+- 先为宿主服务、控制器、迁移和故障排查留出连接。再用数据库允许的剩余连接数除以可能同时在线的进程数，给每个独立的 `*sql.DB` 设置上限。同一个进程的 Worker 可以共享连接池。共享的连接池只计一次。滚动发布、旧节点排空、新节点启动会重叠。
+- 例如 5 个进程各最多 12 个连接，共最多 60 个 Worker 数据库连接。若改为 500 台机器每台一个进程，仍照搬这个上限会变成 6,000 个连接。必须重新评估数据库容量、续租时限和进程部署方式。
+- 定期采集 `DB.Stats()` 的 InUse、MaxOpenConnections、WaitCount 和 WaitDuration。后两者是累计量，按窗口计算差值。结合 `pgqueue.MeasureClaim` 的 Wait、Begin、Bind、Read、Conflicts 和 Fallback 分辨本地排队、连接等待、控制锁与候选争用。
+- 关注 `pg_stat_user_tables` 的死元组、最近自动清理时间，检查 WAL、磁盘可用量和长事务。队列维护按批处理，单轮最多删除 4,096 条已过保护期的空领决定，清空至多 min(维护批次, 256) 份过期的内置结果正文。配置 ResultRetention 为零时持续保留。完整尝试、去重、终态及管理回执仍需纳入容量预算。处理器上传的外部文件由业务方按已发布引用管理。
+
+### 调度、告警和账单
+
+| 观察 | 处理 |
+|---|---|
+| 有就绪任务但连续多个观测窗口没有提交 | 先看 PoolView.Blockers、心跳、可用额度和 ResidentFree，再对照任务时长、查证和续租时间。避免盲目扩容 |
+| PurchasesLastHour 接近 MaxPurchasesPerHour | 按实际滚动小时计数，零上限表示未配置。核查实例启动失败、替换和重试原因 |
+| AllocatedSpotNodes 接近 MaxSpotNodes | 查看 UnconfirmedCreates 和 TerminationsPending。创建回执未知、排空中、未确认释放的实例都要核对 |
+| NeedsAttention 或 RecoveryPending 持续存在 | 按 NodeView 的归属、实例 ID 和创建操作查证平台状态。核查恢复通知和队列可用性。按 RetryAt 和现有管理入口重试 |
+| 控制器切换后 | 核对新会话代次、每个来源的真实提交数、旧请求查证和未释放资源。只看 HTTP 注册成功数不足以确认恢复 |
+
+若观察到异常采购，先调用 `SetScalingPaused(ctx, pool, true)`，该开关也暂停自动缩容。保留宿主进程继续对账，核实需要排空的实例后再操作。采购次数和占位数只控制资源数量。应在云账号侧另设费用告警，定期按账号、地域、池与操作标签核对实例和附属资源。只有确认释放后才能解除对应占位。事件通道可能丢失消息，资源清查以持久记录和云端事实为准。

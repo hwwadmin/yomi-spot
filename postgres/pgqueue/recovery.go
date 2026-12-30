@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/hwwadmin/yomi-spot/internal/watch"
 	"github.com/hwwadmin/yomi-spot/postgres/pgqueue/internal/txqueue"
 	"github.com/hwwadmin/yomi-spot/protocol"
 	"github.com/hwwadmin/yomi-spot/task"
@@ -200,10 +201,22 @@ func (q *queue) Maintain(ctx context.Context, ref protocol.QueueRef, limit int) 
 			if err != nil {
 				return err
 			}
+			report.PrunedClaims += int(n)
 			if n < int64(batch) {
 				break
 			}
 			left -= batch
+		}
+		if q.table == nil {
+			res, err := t.ExecContext(ctx, "UPDATE "+t.Schema+".jobs SET output=NULL,result_expires_at=NULL WHERE ctid IN (SELECT ctid FROM "+t.Schema+".jobs WHERE pool=$1 AND terminal AND result_expires_at<=$2 ORDER BY result_expires_at LIMIT $3 FOR UPDATE SKIP LOCKED)", t.Key, t.At, min(256, limit))
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			report.PrunedResults = int(n)
 		}
 		list, err := t.Active(ctx)
 		if err != nil {
@@ -315,7 +328,7 @@ func (s *executor) Watch(ctx context.Context, id protocol.Session) (<-chan task.
 	key := watchKey{s.q.db, sessionRef(id)}
 	batch, leave := key.join(id)
 	ch := make(chan task.Revocation)
-	go func() {
+	watch.Go(ctx, func() {
 		defer close(ch)
 		defer leave()
 		tick := time.NewTicker(200 * time.Millisecond)
@@ -350,6 +363,6 @@ func (s *executor) Watch(ctx context.Context, id protocol.Session) (<-chan task.
 			}
 			last = next
 		}
-	}()
+	})
 	return ch, nil
 }

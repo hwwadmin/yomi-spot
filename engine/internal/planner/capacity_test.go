@@ -37,6 +37,37 @@ func add(in *Input, source protocol.Source, name string, slots, busy int) protoc
 	return id
 }
 
+func TestSpotQuotaAcrossHeartbeatSkew(t *testing.T) {
+	in := input(50)
+	add(&in, protocol.Resident, "resident", 1, 0)
+	x := add(&in, protocol.Spot, "x", 2, 0)
+	y := add(&in, protocol.Spot, "y", 1, 0)
+	p := Default{}
+	fresh := p.Plan(in)
+	// 数据库采样已不含刚提交的任务，前一拍心跳仍有占用。
+	in.Workers[1].IdleVerified = false
+	in.Workers[1].LocalUsage = []usage{{Route: a, Slots: 1}}
+	d := p.Plan(in)
+	if d.SpotQuota != 49 || d.Quotas[x].Total != 2 || d.Quotas[y].Total != 1 || !reflect.DeepEqual(d.Quotas, fresh.Quotas) || d.MissingSlots < fresh.MissingSlots {
+		t.Fatal("transient revocation or hidden demand", d)
+	}
+	// 业务对这一类型有并发限制时，不能把所有物理槽都变成许可。
+	in.Workers[1].Admission.Effective.TypeLimits = []protocol.TypeLimit{{Type: a.Type, MaxSlots: 1}}
+	if d = p.Plan(in); d.Quotas[x].Total > 1 {
+		t.Fatal("type limit exceeded", d)
+	}
+	in.Workers[1].Admission.Effective.TypeLimits = nil
+	in.DrainBudget = 0
+	in.Demand.Groups[0].Ready = 2
+	if d = p.Plan(in); d.SpotQuota != 1 || d.Quotas[x].Total+d.Quotas[y].Total != 1 {
+		t.Fatal("resident slot not reserved", d)
+	}
+	in.Demand.Groups[0].Ready = 1
+	if d = p.Plan(in); d.SpotQuota != 0 || d.Quotas[x].Total+d.Quotas[y].Total != 0 {
+		t.Fatal("retained spot grant without surplus", d)
+	}
+}
+
 func TestColdAndPending(t *testing.T) {
 	p := Default{}
 	in := input(5)

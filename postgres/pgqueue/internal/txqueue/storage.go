@@ -192,7 +192,14 @@ func (t *Tx) SaveClaim(ctx context.Context, c Claim) error {
 		}
 		pruneAfter = base.Add(24 * time.Hour)
 	}
-	_, err = t.ExecContext(ctx, "INSERT INTO "+t.Schema+".claims(pool,session_id,request_id,data,prune_after) VALUES($1,$2,$3,$4,$5)", t.Key, Key(c.Authority.Session), c.RequestID, string(b), pruneAfter)
+	res, err := t.ExecContext(ctx, "INSERT INTO "+t.Schema+".claims(pool,session_id,request_id,data,prune_after) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING", t.Key, Key(c.Authority.Session), c.RequestID, string(b), pruneAfter)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrChanged
+	}
 	return err
 }
 
@@ -225,6 +232,13 @@ func (t *Tx) SaveStart(ctx context.Context, c Claim, deadline time.Time) error {
  ON CONFLICT(pool,task_id) DO UPDATE SET data=excluded.data,terminal=false RETURNING pool,task_id`
 	}
 	var now time.Time
+	if t.Mixed && c.Authority.Session.Worker.Source == protocol.Resident {
+		// 仅成功新增的领取记一次进展。查证、空领和回滚不推进停滞窗口。
+		_, err = t.ExecContext(ctx, "UPDATE "+t.Schema+".claim_lanes SET revision=revision+1 WHERE pool=$1 AND session_id=$2 AND allocation ? 'Protected'", t.Key, args[5])
+		if err != nil {
+			return err
+		}
+	}
 	err = t.QueryRowContext(ctx, "WITH j AS ("+job+`), a AS (
  INSERT INTO `+t.Schema+`.attempts(pool,task_id,id,data,token,active)
  SELECT pool,task_id,$3,$4,$5,true FROM j RETURNING pool

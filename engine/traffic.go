@@ -8,19 +8,24 @@ import (
 	"time"
 
 	"github.com/hwwadmin/yomi-spot/protocol"
+	"github.com/hwwadmin/yomi-spot/provider"
 	"github.com/hwwadmin/yomi-spot/state"
 )
 
 // 仅合并普通上线和离线带来的复核，不能推迟已到期的撤权或租约检查。
 func (p *pool) reviewSoon() {
-	at := time.Now().Add(min(75*time.Millisecond, p.policy.ReconcileInterval/4))
+	delay := 75 * time.Millisecond
+	if len(p.members) >= 64 {
+		delay = 500 * time.Millisecond
+	}
+	at := time.Now().Add(min(delay, p.policy.ReconcileInterval/4))
 	if p.nextReview.After(at) {
 		p.nextReview = at
 	}
 }
 
-// 耗时 I/O 不访问成员表。池循环等待期间只接受不改变容量、阶段、命令回执
-// 的常规心跳。占用仅是报告，真正执行权由队列事务确认。抢占、重新注册和状态变化仍经完整的串行处理。
+// 耗时 I/O 不访问成员表。池循环等待期间可处理常规心跳和常驻运行许可的确认。
+// 抢占、停领、排空和能力变化仍经完整的串行处理。
 func (p *pool) waitIO(fn func() error) error {
 	if p.beats == nil {
 		return fn()
@@ -43,7 +48,7 @@ func (e *runtime) heartbeat(ctx context.Context, h protocol.Heartbeat, fn func(*
 		return err
 	}
 	result := make(chan error, 1)
-	deferToLoop := false
+	deferToLoop, ready := false, false
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -51,6 +56,10 @@ func (e *runtime) heartbeat(ctx context.Context, h protocol.Heartbeat, fn func(*
 		return errClosed
 	case l.beats <- func(busy bool) {
 		p := l.current
+		if p != nil && p.fenced {
+			result <- protocol.ErrUnavailable
+			return
+		}
 		if ctx.Err() != nil {
 			result <- ctx.Err()
 			return
@@ -59,11 +68,15 @@ func (e *runtime) heartbeat(ctx context.Context, h protocol.Heartbeat, fn func(*
 			result <- errPool
 			return
 		}
+		if h.Phase == protocol.Ready && h.Interruption == nil && h.Session.Worker.Source == protocol.Spot && p.deploying(h.Session.Worker.ID) {
+			ready = true
+			result <- nil
+			return
+		}
 		if busy {
 			m := p.members[h.Session.Worker]
-			if m == nil || !m.alive(time.Now(), p.policy.HeartbeatTimeout) || m.Latest == nil || m.Latest.Phase != h.Phase || m.Latest.Applied != h.Applied || h.Interruption != nil || m.Latest.Interruption != nil ||
-				!reflect.DeepEqual(m.Latest.Offer, h.Offer) ||
-				m.instance != nil && h.Phase == protocol.Ready && p.deploying(m.ID.Worker.ID) {
+			if m == nil || !m.alive(time.Now(), p.policy.HeartbeatTimeout) || m.Latest.Phase != h.Phase || !m.stableAck(h) || h.Interruption != nil || m.Latest.Interruption != nil ||
+				!reflect.DeepEqual(m.Latest.Offer, h.Offer) {
 				deferToLoop = true
 				result <- nil
 				return
@@ -73,11 +86,32 @@ func (e *runtime) heartbeat(ctx context.Context, h protocol.Heartbeat, fn func(*
 	}:
 		err = <-result
 	}
+	if ready {
+		return e.withSession(ctx, id, nil, func(p *pool) error {
+			if original := p.members[h.Session.Worker]; original != nil {
+				cloned := *original
+				p.members[h.Session.Worker] = &cloned
+			}
+			return fn(p)
+		})
+	}
 	if deferToLoop {
 		return e.withPool(ctx, id, fn)
 	}
 	return err
 }
+
+// 连续慢查询时不能让已下发的常驻许可因换版确认排队而被误判超时。
+// 会话身份、序号和版本单调性仍由正常心跳处理核对。
+func (m *member) stableAck(h protocol.Heartbeat) bool {
+	if m.Latest.Applied == h.Applied {
+		return true
+	}
+	return m.ID.Worker.Source == protocol.Resident && h.Phase == protocol.Ready &&
+		m.Issued.Intent == protocol.Run && m.Issued.Permit != nil &&
+		h.Applied.Version == m.Issued.Version && !h.Applied.ClaimsStopped && !h.Applied.Drained
+}
+
 func (p *pool) deploying(id string) bool {
 	for _, n := range p.snapshot.Nodes {
 		if n.Owner.NodeID == id && n.Phase == state.Deploying {
@@ -88,20 +122,18 @@ func (p *pool) deploying(id string) bool {
 }
 
 type sessionCall struct {
-	ctx    context.Context
-	apply  func(*pool) error
-	result chan error
+	instance *protocol.InstanceID
+	ctx      context.Context
+	apply    func(*pool) error
+	result   chan error
 }
 
-func (e *runtime) withSession(ctx context.Context, id protocol.Pool, source protocol.Source, fn func(*pool) error) error {
-	if source != protocol.Resident {
-		return e.withPool(ctx, id, fn)
-	}
+func (e *runtime) withSession(ctx context.Context, id protocol.Pool, instance *protocol.InstanceID, fn func(*pool) error) error {
 	l, err := e.findLoop(ctx, id, false)
 	if err != nil {
 		return err
 	}
-	c := sessionCall{ctx, fn, make(chan error, 1)}
+	c := sessionCall{instance: instance, ctx: ctx, apply: fn, result: make(chan error, 1)}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -115,12 +147,59 @@ func (p *pool) recordSession(ctx context.Context, s state.Session) error {
 	if p.staged == nil {
 		return p.commit(ctx, state.Change{Sessions: []state.Session{s}})
 	}
-	*p.staged = append(*p.staged, s)
+	p.staged.Sessions = append(p.staged.Sessions, s)
 	p.snapshot.Apply(state.Change{Sessions: []state.Session{s}})
 	return nil
 }
 
-// 同批常驻注册和注销在私有副本上顺序核验。快照提交成功后才发布会话并应答。
+// 同批注册只查询已绑定的实例，每个账号地域独立核验。不完整、重复或缺失的观测
+// 不产生许可。观测仅在本批私有副本中有效，下一次注册必须重新询问云端。
+func (p *pool) registrationBatch(ctx context.Context, batch []sessionCall) map[protocol.InstanceID]provider.Inventory {
+	var facts map[protocol.InstanceID]provider.Inventory
+	for _, c := range batch {
+		if c.instance != nil && c.ctx.Err() == nil {
+			if facts == nil {
+				facts = make(map[protocol.InstanceID]provider.Inventory)
+			}
+			facts[*c.instance] = provider.Inventory{}
+		}
+	}
+	if len(facts) == 0 {
+		return nil
+	}
+	groups := map[provider.Scope][]protocol.InstanceID{}
+	for _, n := range p.snapshot.Nodes {
+		if n.Instance == nil || n.Phase == state.Ended || n.Phase == state.Terminating {
+			continue
+		}
+		if _, ok := facts[*n.Instance]; ok {
+			groups[n.Scope] = append(groups[n.Scope], *n.Instance)
+		}
+	}
+	for scope, ids := range groups {
+		cloud := p.provider(scope)
+		if cloud == nil {
+			continue
+		}
+		var inv provider.Inventory
+		err := p.waitIO(func() error { var err error; inv, err = cloud.Observe(ctx, ids); return err })
+		if err != nil || !inv.Complete {
+			continue
+		}
+		for _, obs := range inv.Instances {
+			if !slices.Contains(ids, obs.Instance) {
+				continue
+			}
+			one := facts[obs.Instance]
+			one.Complete, one.ObservedAt = true, inv.ObservedAt
+			one.Instances = append(one.Instances, obs)
+			facts[obs.Instance] = one
+		}
+	}
+	return facts
+}
+
+// 同批注册、首次就绪和注销在私有副本上顺序核验。快照提交成功后才发布会话并应答。
 func (l *poolLoop) sessionsBatch(ctx context.Context, c Config, first sessionCall) {
 	batch := []sessionCall{first}
 	timer := time.NewTimer(time.Millisecond)
@@ -135,20 +214,32 @@ collect:
 		}
 	}
 	p := l.current
-	if p == nil || !time.Now().Before(p.lease.ExpiresAt) {
+	if p == nil || p.fenced || !time.Now().Before(p.lease.ExpiresAt) {
+		err := errPool
+		if p != nil && p.fenced {
+			err = protocol.ErrUnavailable
+		}
 		for _, r := range batch {
-			r.result <- errPool
+			r.result <- err
+		}
+		return
+	}
+	call, cancel := context.WithTimeout(ctx, c.Timing.OperationTimeout)
+	facts := p.registrationBatch(call, batch)
+	cancel()
+	if !time.Now().Before(p.lease.ExpiresAt) {
+		for _, r := range batch {
+			r.result <- errOwnership
 		}
 		return
 	}
 	shadow := *p
+	shadow.registrationFacts = facts
+	shadow.beats = nil
 	shadow.members = maps.Clone(p.members)
-	shadow.boots = maps.Clone(p.boots)
-	for id, h := range shadow.boots {
-		shadow.boots[id] = maps.Clone(h)
-	}
 	shadow.snapshot.Sessions = slices.Clone(p.snapshot.Sessions)
-	var changes []state.Session
+	shadow.snapshot.Nodes = slices.Clone(p.snapshot.Nodes)
+	var changes state.Change
 	shadow.staged = &changes
 	pending := batch[:0]
 	for _, r := range batch {
@@ -163,13 +254,13 @@ collect:
 		pending = append(pending, r)
 	}
 	var err error
-	if len(changes) > 0 {
-		call, cancel := context.WithTimeout(ctx, c.Timing.OperationTimeout)
-		defer cancel()
-		err = p.commit(call, state.Change{Sessions: changes})
-		if err == nil {
-			p.members, p.boots, p.nextReview = shadow.members, shadow.boots, shadow.nextReview
-		}
+	if len(changes.Sessions)+len(changes.Nodes) > 0 {
+		write, stop := context.WithTimeout(ctx, c.Timing.OperationTimeout)
+		err = p.commit(write, changes)
+		stop()
+	}
+	if err == nil {
+		p.members, p.nextReview = shadow.members, shadow.nextReview
 	}
 	for _, r := range pending {
 		r.result <- err

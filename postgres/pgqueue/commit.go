@@ -165,7 +165,11 @@ func (e *executor) Commit(ctx context.Context, c task.Completion) (task.Decision
 				return err
 			}
 		} else if r.Outcome == task.Succeeded {
-			if _, err = t.ExecContext(ctx, "UPDATE "+t.Schema+".jobs SET output=$3 WHERE pool=$1 AND task_id=$2", t.Key, x.ID.TaskID, r.Output); err != nil {
+			var expiry any
+			if j.ResultRetention > 0 {
+				expiry = t.At.Add(j.ResultRetention)
+			}
+			if _, err = t.ExecContext(ctx, "UPDATE "+t.Schema+".jobs SET output=$3,result_expires_at=$4 WHERE pool=$1 AND task_id=$2", t.Key, x.ID.TaskID, r.Output, expiry); err != nil {
 				return err
 			}
 		}
@@ -212,7 +216,7 @@ func (e *executor) ResolveCommit(ctx context.Context, id task.ExecutionID) (task
 	d := task.Lost
 	var confirmed task.Outcome
 	// 取任务行锁等候正在提交的事务退出，先查历史决定。
-	_, err := e.q.execution(ctx, id, txqueue.UpdateAttempt, func(ctx context.Context, t *txqueue.Tx) error {
+	_, err := e.q.execution(ctx, id, txqueue.ResolveResult, func(ctx context.Context, t *txqueue.Tx) error {
 		a, err := t.Attempt(ctx, id)
 		if err != nil {
 			return err

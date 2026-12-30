@@ -242,9 +242,14 @@ func TestMixedPriorityAcrossPools(t *testing.T) {
 	wg.Wait()
 	t.Logf("mixed concurrent claims=%d resident=4 elapsed=%v", total, time.Since(started))
 	seen := map[string]bool{}
+	var parallelResidents, parallelSpots int
 	for i, r := range results {
-		if stats[i].Parallel {
-			t.Fatal("mixed allocation used an independent grant")
+		if stats[i].Parallel && r.Execution != nil {
+			if i < 4 {
+				parallelResidents++
+			} else {
+				parallelSpots++
+			}
 		}
 		if r.Execution == nil {
 			if i < 4 || r.Decision != task.NotApplied || r.Reason != task.NoMatchingWork && r.Reason != task.ResidentReserved {
@@ -263,8 +268,8 @@ func TestMixedPriorityAcrossPools(t *testing.T) {
 			t.Fatal(d, err)
 		}
 	}
-	if len(seen) != 12 {
-		t.Fatal(seen)
+	if len(seen) != 12 || parallelResidents != 4 || parallelSpots == 0 {
+		t.Fatal(seen, parallelResidents, parallelSpots)
 	}
 }
 

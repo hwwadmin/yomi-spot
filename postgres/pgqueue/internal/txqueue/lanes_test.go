@@ -3,11 +3,12 @@ package txqueue
 import (
 	"context"
 	"errors"
-	"github.com/hwwadmin/yomi-spot/protocol"
-	"github.com/hwwadmin/yomi-spot/task"
 	"sync"
 	"testing"
 	"testing/synctest"
+
+	"github.com/hwwadmin/yomi-spot/protocol"
+	"github.com/hwwadmin/yomi-spot/task"
 )
 
 func TestIndependentAllocationProof(t *testing.T) {
@@ -33,7 +34,7 @@ func TestIndependentAllocationProof(t *testing.T) {
 	}
 	a.SpotQuota = 2
 	a.Grants[1].Session.Worker.Source = protocol.Resident
-	if independent(a, nil) {
+	if !independent(a, nil) {
 		t.Fatal("mixed")
 	}
 	a.Grants[0].Session.Worker.Source = protocol.Resident
@@ -54,7 +55,7 @@ func TestIndependentAllocationProof(t *testing.T) {
 func TestLaneGateCancellation(t *testing.T) {
 	q := protocol.QueueRef{Scope: "test"}
 	for range 2 {
-		release, err := takeLane(t.Context(), q)
+		release, err := takeLane(t.Context(), laneKey{queue: q, source: protocol.Spot})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,15 +63,135 @@ func TestLaneGateCancellation(t *testing.T) {
 	}
 	ctx, stop := context.WithCancel(t.Context())
 	stop()
-	if _, err := takeLane(ctx, q); !errors.Is(err, context.Canceled) {
+	if _, err := takeLane(ctx, laneKey{queue: q, source: protocol.Spot}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+	resident, err := takeLane(t.Context(), laneKey{queue: q, source: protocol.Resident})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resident()
 	q.Scope = "other"
-	release, err := takeLane(t.Context(), q)
+	release, err := takeLane(t.Context(), laneKey{queue: q, source: protocol.Spot})
 	if err != nil {
 		t.Fatal(err)
 	}
 	release()
+}
+
+func TestLaneLookupAndCanceledQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := laneKey{queue: protocol.QueueRef{Scope: "busy"}, source: protocol.Spot}
+		lookup := key
+		lookup.lookup = true
+		hold := func(k laneKey) func() {
+			t.Helper()
+			release, err := takeLane(t.Context(), k)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return release
+		}
+		first, second := hold(key), hold(key)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		type result struct {
+			id      int
+			release func()
+			err     error
+		}
+		got := make(chan result, 4)
+		enqueue := func(ctx context.Context, k laneKey, id int) {
+			go func() {
+				release, err := takeLane(ctx, k)
+				got <- result{id, release, err}
+			}()
+			synctest.Wait()
+		}
+		enqueue(t.Context(), key, 1)
+		enqueue(ctx, key, 2)
+		enqueue(t.Context(), key, 3)
+		// 普通名额已用尽，查证仍可前进，但不能无限占用连接。
+		receipt, otherReceipt := hold(lookup), hold(lookup)
+		enqueue(t.Context(), lookup, 4)
+		if len(got) != 0 {
+			t.Fatal("bypassed gate")
+		}
+		cancel()
+		if c := <-got; c.id != 2 || !errors.Is(c.err, context.Canceled) || c.release != nil {
+			t.Fatal(c)
+		}
+		receipt()
+		next := <-got
+		if next.id != 4 || next.err != nil {
+			t.Fatal(next)
+		}
+		next.release()
+		otherReceipt()
+		first()
+		for _, id := range []int{1, 3} {
+			c := <-got
+			if c.id != id || c.err != nil {
+				t.Fatal(c)
+			}
+			c.release()
+		}
+		second()
+		lanes.Lock()
+		defer lanes.Unlock()
+		if lanes.byQueue[key] != nil || lanes.byQueue[lookup] != nil {
+			t.Fatal("leaked queue")
+		}
+	})
+}
+
+func TestLaneBurstShrinksWhileBusy(t *testing.T) {
+	for _, tc := range []struct {
+		source protocol.Source
+		want   int
+	}{{protocol.Resident, 3}, {protocol.Spot, 2}} {
+		synctest.Test(t, func(t *testing.T) {
+			key := laneKey{queue: protocol.QueueRef{Scope: "shrink"}, source: tc.source}
+			entered := make(chan func(), 128)
+			for range 128 {
+				go func() {
+					release, err := takeLane(t.Context(), key)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					entered <- release
+				}()
+			}
+			synctest.Wait()
+			if n := len(entered); n != 4 {
+				t.Fatal(n)
+			}
+			for range 2 {
+				(<-entered)()
+			}
+			synctest.Wait()
+			if n := len(entered); n != tc.want {
+				t.Errorf("%v: expected %d permits for 126 users, got %d", tc.source, tc.want, n)
+			}
+			for range 63 {
+				(<-entered)()
+			}
+			synctest.Wait()
+			if n := len(entered); n != 2 {
+				t.Errorf("burst permits retained: %d", n)
+			}
+			for range 63 {
+				(<-entered)()
+			}
+			synctest.Wait()
+			lanes.Lock()
+			defer lanes.Unlock()
+			if lanes.byQueue[key] != nil {
+				t.Fatal("burst leaked")
+			}
+		})
+	}
 }
 
 func TestLaneBurstBoundAndReset(t *testing.T) {
@@ -81,7 +202,7 @@ func TestLaneBurstBoundAndReset(t *testing.T) {
 		out := make(chan struct{})
 		for range 600 {
 			wg.Go(func() {
-				release, err := takeLane(t.Context(), q)
+				release, err := takeLane(t.Context(), laneKey{queue: q, source: protocol.Spot})
 				if err != nil {
 					t.Error(err)
 					return
@@ -99,8 +220,34 @@ func TestLaneBurstBoundAndReset(t *testing.T) {
 		wg.Wait()
 		lanes.Lock()
 		defer lanes.Unlock()
-		if lanes.byQueue[q] != nil {
+		if lanes.byQueue[laneKey{queue: q, source: protocol.Spot}] != nil {
 			t.Fatal("burst state retained")
 		}
 	})
+}
+
+func TestRouteBudgetProof(t *testing.T) {
+	r := protocol.Route{Queue: "only"}
+	a := task.Allocation{SpotQuota: 8, RouteQuotas: []protocol.RouteUsage{{Route: r, Slots: 4}}}
+	for _, id := range []string{"a", "b"} {
+		g := task.Grant{Session: protocol.Session{ID: id, Worker: protocol.WorkerID{ID: id, Source: protocol.Spot}}, Allowance: protocol.Allowance{Capacity: protocol.Capacity{Routes: []protocol.Route{r}, Slots: 2}, Quota: 2, RouteQuotas: []protocol.RouteUsage{{Route: r, Slots: 2}}}}
+		a.Grants = append(a.Grants, g)
+	}
+	if !independent(a, nil) {
+		t.Fatal("single-route quota")
+	}
+	for name, change := range map[string]func(*task.Allocation){
+		"pool":      func(a *task.Allocation) { a.RouteQuotas[0].Slots-- },
+		"grant":     func(a *task.Allocation) { a.Grants[0].Allowance.RouteQuotas[0].Slots-- },
+		"missing":   func(a *task.Allocation) { a.Grants[0].Allowance.RouteQuotas = nil },
+		"duplicate": func(a *task.Allocation) { a.Grants[1] = a.Grants[0] },
+		"other":     func(a *task.Allocation) { a.RouteQuotas[0].Route.Queue = "other" },
+		"multiple":  func(a *task.Allocation) { a.RouteQuotas = append(a.RouteQuotas, protocol.RouteUsage{}) },
+	} {
+		b := a.Clone()
+		change(&b)
+		if independent(b, nil) {
+			t.Error(name)
+		}
+	}
 }

@@ -18,7 +18,8 @@ type Table struct {
 	UniqueCandidates bool
 	// ParallelClaims 仅适用于单路由、唯一候选且 Load 只读取并锁定本任务输入的表。
 	// 显式开启后，独立额度领取使用可重复读和行锁，允许跳过另一事务正在领取的行。
-	// 共享额度和常驻预留仍用可串行化事务。两端使用同一映射，要求直连或会话级连接池。
+	// 混合池优先保留常驻队首。无法证明额度独立或积压不足时回到整池可串行化事务。
+	// 两端使用同一映射，要求直连或会话级连接池。
 	ParallelClaims bool
 	// SingleRowFinish 仅允许 Finish 依据本次结果条件更新本任务唯一业务行，不能有跨行约束、触发器或其他读写。
 	// 显式开启后，提交用可重复读和任务行锁，默认仍为可串行化。管理事务不受影响。
@@ -27,6 +28,13 @@ type Table struct {
 	RetryPriorityStep int
 	Routing           task.Routing
 	List              func(context.Context, protocol.QueueRef) (CandidateQuery, error) `json:"-"`
+}
+
+// WithParallelClaims 显式声明单路由候选唯一，且 Load 只锁定当前任务。
+// 仅限直连或会话级连接池。Finish 的事务约束独立，默认仍可跨行写回。
+func (t Table) WithParallelClaims() Table {
+	t.UniqueCandidates, t.ParallelClaims = true, true
+	return t
 }
 
 // SingleTable 从实际连接取得范围并声明唯一任务路由。两端分别使用自己的连接。
