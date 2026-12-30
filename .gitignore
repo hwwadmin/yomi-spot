@@ -3,6 +3,13 @@ target/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
+# Local environment files and key material
+.env
+.env.local
+*.key
+*.pem
+*.p12
+
 ### IntelliJ IDEA ###
 .idea/
 *.iws
