@@ -1,0 +1,48 @@
+diff --git a/lanes.go b/lanes.go
+--- a/lanes.go
++++ b/lanes.go
+@@ -307 +307 @@ type laneGate struct {
+-type laneLoad struct{ users, running int }
++type laneLoad struct{ users, running, inUse int }
+@@ -333,5 +333,2 @@ func (g *laneGate) canStart(key laneKey, ticket *laneTicket) bool {
+-	if key.source == protocol.Spot {
+-		// 同一队列的竞价领取争用相同候选。池有明确上限时，积压只增加
+-		// 排队人数，不增加争抢者。多个池仍共享进程内的两路。
+-		limit = 2
+-		if ticket.pool == nil {
++	if ticket.pool == nil {
++		if key.source == protocol.Spot {
+@@ -340,2 +336,0 @@ func (g *laneGate) canStart(key laneKey, ticket *laneTicket) bool {
+-	}
+-	if ticket.pool == nil {
+@@ -353,0 +349,10 @@ func (g *laneGate) canStart(key laneKey, ticket *laneTicket) bool {
++		// 只有本来源时，连接已被后续执行占用就收回竞价的额外并发，
++		// 避免所有进程持续扩容，加重候选冲突。
++		if key.source == protocol.Spot && load.inUse >= ticket.maxOpen/2 {
++			budget = min(budget, 2+2*(users/128))
++		}
++		return load.running < budget
++	}
++	// 混合来源已共享基础预算。只有在用连接尚未超过该预算时才允许
++	// 临时多一路，避免叠加两组领取后的归属检查、进度写入和提交。
++	if budget >= 3 && load.inUse <= budget && load.running+other.running <= budget {
+@@ -395,0 +401 @@ func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
++	var inUse int
+@@ -397 +403,2 @@ func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
+-		ticket.maxOpen = db.Conn.Stats().MaxOpenConnections
++		stats := db.Conn.Stats()
++		ticket.maxOpen, inUse = stats.MaxOpenConnections, stats.InUse
+@@ -418,0 +426 @@ func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
++		load.inUse = inUse
+@@ -426,0 +435,5 @@ func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
++		// 采样在全局锁外，且事务已归还自己的连接。仅用作准入提示。
++		used := 0
++		if load != nil {
++			used = ticket.pool.Stats().InUse
++		}
+@@ -438,0 +452 @@ func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
++			load.inUse = used
+@@ -443,0 +458,3 @@ func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
++				if other := peer.pools[ticket.pool]; other != nil {
++					other.inUse = used
++				}

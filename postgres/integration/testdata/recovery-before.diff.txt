@@ -1,0 +1,147 @@
+diff --git a/sample.go b/sample.go
+--- a/sample.go
++++ b/sample.go
+@@ -15,4 +15,3 @@ type sample struct {
+-	total      int
+-	unassigned int // 单路由中尚未计入本轮点名会话的在途数。
+-	open       []usage
+-	scalar     bool
++	total  int
++	open   []usage
++	scalar bool
+@@ -146,4 +144,0 @@ func readSample(in Input) (sample, string) {
+-	if len(s.open) == 1 {
+-		// flights 已扣除 Included，不能把正在执行的本代任务再留一份额度。
+-		s.unassigned = flights[s.open[0].Route]
+-	}
+diff --git a/capacity.go b/capacity.go
+--- a/capacity.go
++++ b/capacity.go
+@@ -68,15 +68,14 @@ type Decision struct {
+-	SampleID        string
+-	DemandSlots     int
+-	FinishingSlots  int
+-	UnassignedSlots int // 仅用于单路由授权收紧，不影响扩缩容、停领或单机配额。
+-	TargetSlots     int
+-	SpotQuota       int
+-	MissingSlots    int
+-	RouteQuotas     []protocol.RouteUsage
+-	MissingByRoute  []protocol.RouteUsage
+-	Quotas          map[protocol.Session]SessionQuota
+-	Create          []Placement
+-	Resume          []protocol.Session
+-	Drain           []protocol.Session
+-	Recycle         []protocol.Session
+-	Blockers        []string
++	SampleID       string
++	DemandSlots    int
++	FinishingSlots int
++	TargetSlots    int
++	SpotQuota      int
++	MissingSlots   int
++	RouteQuotas    []protocol.RouteUsage
++	MissingByRoute []protocol.RouteUsage
++	Quotas         map[protocol.Session]SessionQuota
++	Create         []Placement
++	Resume         []protocol.Session
++	Drain          []protocol.Session
++	Recycle        []protocol.Session
++	Blockers       []string
+diff --git a/fit.go b/fit.go
+--- a/fit.go
++++ b/fit.go
+@@ -18 +18 @@ func (s sample) fit(in Input) (fit, error) {
+-	d := Decision{SampleID: in.Demand.SampleID, DemandSlots: s.total, UnassignedSlots: s.unassigned, Quotas: make(map[protocol.Session]SessionQuota)}
++	d := Decision{SampleID: in.Demand.SampleID, DemandSlots: s.total, Quotas: make(map[protocol.Session]SessionQuota)}
+diff --git a/schedule.go b/schedule.go
+--- a/schedule.go
++++ b/schedule.go
+@@ -190,3 +190,3 @@ func (p *pool) install(ctx context.Context, a task.Allocation, conditions []task
+-// 单路由保留本轮未点名的在途占用，避免把新许可和旧执行挤进同一份额度。
+-// 同时受原池及路由上限约束。采样不能释放任何占用，安装时仍由任务库逐笔复核。
+-func boundGrants(a *task.Allocation, unassigned int) {
++// 单路由授权的可用总额不大于所有竞价许可之和。只发布实际能用的上限，
++// 防止大积压每减少一条就换整池版本。旧执行仍从额度中扣除，直到回收或确认停领。
++func boundGrants(a *task.Allocation) {
+@@ -210 +209,0 @@ func boundGrants(a *task.Allocation, unassigned int) {
+-	remaining -= min(remaining, max(0, unassigned))
+@@ -253 +252 @@ func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
+-		boundGrants(&a, d.UnassignedSlots)
++		boundGrants(&a)
+diff --git a/lanes.go b/lanes.go
+--- a/lanes.go
++++ b/lanes.go
+@@ -19 +19 @@ import (
+-// 未获授权的旧会话必须有足够的池与路由余额覆盖全部在途。混合池只在保护全部常驻额度后的尾部并行领竞价任务。
++// 且没有旧会话或超额在途。混合池只在保护全部常驻额度后的尾部并行领竞价任务。
+@@ -55 +55 @@ func independent(a task.Allocation, active []Attempt) bool {
+-		if v.Execution.Route != route {
++		if available[s] <= 0 || v.Execution.Route != route {
+@@ -58,13 +58 @@ func independent(a task.Allocation, active []Attempt) bool {
+-		if left, current := available[s]; current {
+-			if left <= 0 {
+-				return false
+-			}
+-			available[s]--
+-			continue
+-		}
+-		// 无本代授权的会话无法新增执行。其每笔在途都从所有新授权之外
+-		// 的同路由余额扣除，余额不足时保留整池裁决，不依赖需求采样准确性。
+-		if len(a.RouteQuotas) != 1 || budget <= 0 || (s.Worker.Source != protocol.Spot && s.Worker.Source != protocol.Resident) {
+-			return false
+-		}
+-		budget--
++		available[s]--
+diff --git a/executor.go b/executor.go
+--- a/executor.go
++++ b/executor.go
+@@ -6 +5,0 @@ import (
+-	"hash/fnv"
+@@ -28 +26,0 @@ type Executor struct {
+-	SpreadFirstClaim                         bool                                       // 只在启动前配置，竞价会话重新注册后错开首次领取。
+@@ -297,12 +294,0 @@ func (e *Executor) available(c protocol.Command) ([]protocol.Route, int) {
+-// 按新会话 ID 把第一批竞价请求散开。绝不占用领取许可、连接或在途槽位。
+-// 等待发生在发起请求前，醒来重读指令、额度及有效期，不为短许可延长截止时间。
+-func recoveryDelay(session string, timeout, valid time.Duration) time.Duration {
+-	window := min(2*time.Second, timeout/2, valid/4)
+-	if window <= 0 {
+-		return 0
+-	}
+-	h := fnv.New32a()
+-	_, _ = h.Write([]byte(session))
+-	return time.Duration(uint64(window) * uint64(h.Sum32()) >> 32)
+-}
+-
+@@ -329,8 +314,0 @@ func (e *Executor) pull() bool {
+-	if !closing && e.SpreadFirstClaim {
+-		e.SpreadFirstClaim = false
+-		if delay := recoveryDelay(c.Session.ID, e.limits.ClaimTimeout, p.ExpiresAt.Sub(now)); delay > 0 {
+-			e.next = now.Add(delay)
+-			e.mu.Unlock()
+-			return false
+-		}
+-	}
+diff --git a/runtime.go b/runtime.go
+--- a/runtime.go
++++ b/runtime.go
+@@ -433 +432,0 @@ func (w *runtime) session(ctx context.Context, b Bindings, t Timing, reg protoco
+-	e.SpreadFirstClaim = reg.Previous != nil && id.Worker.Source == protocol.Spot
+diff --git a/db.go b/db.go
+--- a/db.go
++++ b/db.go
+@@ -516,15 +515,0 @@ func (db DB) once(ctx context.Context, access Access, fn func(context.Context, *
+-	// 控制锁被安装/撤权事务持有时，普通领取、进度和提交都会在库内阻塞。
+-	// 在借连接前限制这组事务。控制写入已有专属连接，不能重复申请。
+-	if db.Parallel && db.pinned == nil && access != RenewLease && access != ResolveResult && access != Observe {
+-		start := time.Now()
+-		release, err := takeControlSlot(ctx, db.Conn)
+-		if st != nil {
+-			st.Wait += time.Since(start)
+-		}
+-		if err != nil {
+-			return RolledBack, err
+-		}
+-		if release != nil {
+-			defer release()
+-		}
+-	}

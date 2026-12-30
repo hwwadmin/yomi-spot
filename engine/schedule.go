@@ -187,9 +187,9 @@ func (p *pool) install(ctx context.Context, a task.Allocation, conditions []task
 	return receipt, nil
 }
 
-// 单路由授权的可用总额不大于所有竞价许可之和。只发布实际能用的上限，
-// 防止大积压每减少一条就换整池版本。旧执行仍从额度中扣除，直到回收或确认停领。
-func boundGrants(a *task.Allocation) {
+// 单路由保留本轮未点名的在途占用，避免把新许可和旧执行挤进同一份额度。
+// 同时受原池及路由上限约束。采样不能释放任何占用，安装时仍由任务库逐笔复核。
+func boundGrants(a *task.Allocation, unassigned int) {
 	if len(a.RouteQuotas) != 1 || a.RouteQuotas[0].Slots != a.SpotQuota {
 		return
 	}
@@ -207,6 +207,7 @@ func boundGrants(a *task.Allocation) {
 		}
 		remaining -= p.Quota
 	}
+	remaining -= min(remaining, max(0, unassigned))
 	if remaining > 0 {
 		a.SpotQuota -= remaining
 		a.RouteQuotas = slices.Clone(a.RouteQuotas)
@@ -249,7 +250,7 @@ func (p *pool) authorize(ctx context.Context, d planner.Decision) error {
 		commands[m.ID] = c
 	}
 	if p.deps.Queue.Admission != nil {
-		boundGrants(&a)
+		boundGrants(&a, d.UnassignedSlots)
 		if unknown > 0 || !reflect.DeepEqual(a, p.allocation) {
 			a.ID = next
 		}

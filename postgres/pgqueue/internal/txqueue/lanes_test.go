@@ -52,6 +52,10 @@ func TestIndependentAllocationProof(t *testing.T) {
 	}
 }
 
+func takeLane(ctx context.Context, q laneKey) (func(), error) {
+	return (DB{}).takeLane(ctx, q)
+}
+
 func TestLaneGateCancellation(t *testing.T) {
 	q := protocol.QueueRef{Scope: "test"}
 	for range 2 {
@@ -224,6 +228,43 @@ func TestLaneBurstBoundAndReset(t *testing.T) {
 			t.Fatal("burst state retained")
 		}
 	})
+}
+
+func TestRecoveryAdmissionProof(t *testing.T) {
+	route := protocol.Route{Queue: "only"}
+	quota := func(n int) []protocol.RouteUsage { return []protocol.RouteUsage{{Route: route, Slots: n}} }
+	a := task.Allocation{SpotQuota: 3, RouteQuotas: quota(3)}
+	for _, id := range []string{"first", "second"} {
+		s := protocol.Session{ID: id, Worker: protocol.WorkerID{Source: protocol.Spot, ID: id}}
+		a.Grants = append(a.Grants, task.Grant{Session: s, Allowance: protocol.Allowance{Capacity: protocol.Capacity{Routes: []protocol.Route{route}, Slots: 1}, Quota: 1, RouteQuotas: quota(1)}})
+	}
+	current := Attempt{Execution: task.Execution{Route: route, ID: task.ExecutionID{Session: a.Grants[0].Session}}}
+	old := current
+	old.Execution.ID.Session.ID = "old"
+	if !independent(a, []Attempt{old, current}) {
+		t.Fatal("one spare covers the old attempt")
+	}
+	if independent(a, []Attempt{old, old}) || independent(a, []Attempt{current, current}) {
+		t.Fatal("double charged spare or overfilled session")
+	}
+	other := old
+	other.Execution.Route.Queue = "different"
+	if independent(a, []Attempt{other}) {
+		t.Fatal("cross-route occupancy")
+	}
+	a.RouteQuotas = quota(2)
+	if independent(a, []Attempt{old}) {
+		t.Fatal("route ceiling")
+	}
+	a.RouteQuotas = nil
+	if independent(a, []Attempt{old}) {
+		t.Fatal("missing per-route ceiling")
+	}
+	a.RouteQuotas = quota(3)
+	a.Finishing = []protocol.Session{old.Execution.ID.Session}
+	if independent(a, []Attempt{old}) {
+		t.Fatal("finishing requires full arbitration")
+	}
 }
 
 func TestRouteBudgetProof(t *testing.T) {

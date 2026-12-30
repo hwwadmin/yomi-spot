@@ -16,7 +16,7 @@ import (
 )
 
 // 单路由授权已由 BindReview 检查。再确认池、路由和会话额度可以完全拆开，
-// 且没有旧会话或超额在途。混合池只在保护全部常驻额度后的尾部并行领竞价任务。
+// 未获授权的旧会话必须有足够的池与路由余额覆盖全部在途。混合池只在保护全部常驻额度后的尾部并行领竞价任务。
 func independent(a task.Allocation, active []Attempt) bool {
 	if len(a.Grants) < 2 || len(a.Finishing) > 0 || len(a.Grants[0].Allowance.Capacity.Routes) != 1 {
 		return false
@@ -52,10 +52,22 @@ func independent(a task.Allocation, active []Attempt) bool {
 	}
 	for _, v := range active {
 		s := v.Execution.ID.Session
-		if available[s] <= 0 || v.Execution.Route != route {
+		if v.Execution.Route != route {
 			return false
 		}
-		available[s]--
+		if left, current := available[s]; current {
+			if left <= 0 {
+				return false
+			}
+			available[s]--
+			continue
+		}
+		// 无本代授权的会话无法新增执行。其每笔在途都从所有新授权之外
+		// 的同路由余额扣除，余额不足时保留整池裁决，不依赖需求采样准确性。
+		if len(a.RouteQuotas) != 1 || budget <= 0 || (s.Worker.Source != protocol.Spot && s.Worker.Source != protocol.Resident) {
+			return false
+		}
+		budget--
 	}
 	return true
 }
@@ -300,71 +312,159 @@ var lanes = struct {
 
 type laneGate struct {
 	running int
-	waiting list.List // chan struct{}，按到达顺序唤醒
+	waiting list.List // *laneTicket，按到达顺序唤醒
+	pools   map[*sql.DB]*laneLoad
 }
 
-// 查证不能发起新的领取，独立保留两路。重启和排空时会集中查证，
-// 不能让这些请求被新领取阻塞，也不随查证积压继续抢占连接。
-// 普通名额随当前压力收缩，不保留历史峰值。调用方持有 lanes 锁。
-func (g *laneGate) wake(key laneKey) {
+type laneLoad struct{ users, running int }
+
+type laneTicket struct {
+	ready   chan struct{}
+	pool    *sql.DB
+	maxOpen int
+}
+
+func (key laneKey) peer() laneKey {
+	if key.source == protocol.Spot {
+		key.source = protocol.Resident
+	} else {
+		key.source = protocol.Spot
+	}
+	return key
+}
+
+// 同一来源仍跨连接池共享进程上限。仅对明确限制连接数的池细分预算，
+// 给领取后随即发生的归属检查、进度、提交及续期留出余量。
+// 两种来源都在时按本池在途和排队人数分配，至少各一路。只收缩新发放的名额。
+func (g *laneGate) canStart(key laneKey, ticket *laneTicket) bool {
+	if key.lookup {
+		return g.running < 2
+	}
 	users := g.running + g.waiting.Len()
-	if users == 0 {
+	limit := min(8, 2+users/64)
+	if key.source == protocol.Spot {
+		// 同一队列的竞价领取争用相同候选。池有明确上限时，积压只增加
+		// 排队人数，不增加争抢者。多个池仍共享进程内的两路。
+		limit = 2
+		if ticket.pool == nil {
+			limit = min(8, 2+2*(users/128))
+		}
+	}
+	if ticket.pool == nil {
+		return g.running < limit
+	}
+	if g.running >= limit {
+		return false
+	}
+	load := g.pools[ticket.pool]
+	budget := min(16, max(1, ticket.maxOpen/4))
+	var other *laneLoad
+	if peer := lanes.byQueue[key.peer()]; peer != nil {
+		other = peer.pools[ticket.pool]
+	}
+	if other == nil {
+		return load.running < budget
+	}
+	budget = max(2, budget)
+	total := load.users + other.users
+	// 两边使用同一个常驻份额取整，避免奇数名额重复分配。
+	residents := load.users
+	if key.source == protocol.Spot {
+		residents = other.users
+	}
+	share := max(1, min(budget-1, (budget*residents+total/2)/total))
+	if key.source == protocol.Spot {
+		share = budget - share
+	}
+	return load.running < share
+}
+
+// 查证独立保留两路。调用方持有 lanes 锁。
+func (g *laneGate) wake(key laneKey) {
+	if g.running == 0 && g.waiting.Len() == 0 {
 		delete(lanes.byQueue, key)
 		return
 	}
-	limit := min(8, 2+users/64)
-	// 竞价可能同时与常驻争用连接池，仍按原有阶梯扩容，给执行和续租留出余量。
-	if key.source == protocol.Spot {
-		limit = min(8, 2+2*(users/128))
-	}
-	if key.lookup {
-		limit = 2
-	}
-	for g.running < limit && g.waiting.Len() > 0 {
+	for g.waiting.Len() > 0 {
+		front := g.waiting.Front()
+		ticket := front.Value.(*laneTicket)
+		if !g.canStart(key, ticket) {
+			return
+		}
+		g.waiting.Remove(front)
 		g.running++
-		close(g.waiting.Remove(g.waiting.Front()).(chan struct{}))
+		if ticket.pool != nil {
+			g.pools[ticket.pool].running++
+		}
+		close(ticket.ready)
 	}
 }
 
-func takeLane(ctx context.Context, q laneKey) (func(), error) {
+func (db DB) takeLane(ctx context.Context, q laneKey) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ready := make(chan struct{})
+	ticket := &laneTicket{ready: make(chan struct{})}
+	if !q.lookup && db.Conn != nil && (q.source == protocol.Spot || q.source == protocol.Resident) {
+		ticket.maxOpen = db.Conn.Stats().MaxOpenConnections
+		if ticket.maxOpen > 0 {
+			ticket.pool = db.Conn
+		}
+	}
 	lanes.Lock()
 	g := lanes.byQueue[q]
 	if g == nil {
 		g = &laneGate{}
 		lanes.byQueue[q] = g
 	}
-	entry := g.waiting.PushBack(ready)
+	var load *laneLoad
+	if ticket.pool != nil {
+		if g.pools == nil {
+			g.pools = make(map[*sql.DB]*laneLoad)
+		}
+		load = g.pools[ticket.pool]
+		if load == nil {
+			load = &laneLoad{}
+			g.pools[ticket.pool] = load
+		}
+		load.users++
+	}
+	entry := g.waiting.PushBack(ticket)
 	g.wake(q)
 	lanes.Unlock()
 
+	// 取消与交接可以同时发生。在锁内区分排队取消和已授出的名额，
+	// 并唤醒因本来源占用预算而等待的另一来源。
 	release := func() {
 		lanes.Lock()
-		g.running--
-		g.wake(q)
-		lanes.Unlock()
-	}
-	select {
-	case <-ctx.Done():
-		lanes.Lock()
+		defer lanes.Unlock()
 		select {
-		case <-ready:
-			// 取消与交接同时发生，已经授出的名额也必须归还。
+		case <-ticket.ready:
 			g.running--
+			if load != nil {
+				load.running--
+			}
 		default:
 			g.waiting.Remove(entry)
 		}
-		g.wake(q)
-		lanes.Unlock()
-		return nil, ctx.Err()
-	case <-ready:
-		if err := ctx.Err(); err != nil {
-			release()
-			return nil, err
+		if load != nil {
+			load.users--
+			if load.users == 0 {
+				delete(g.pools, ticket.pool)
+			}
+			if peer := lanes.byQueue[q.peer()]; peer != nil {
+				peer.wake(q.peer())
+			}
 		}
-		return release, nil
+		g.wake(q)
 	}
+	select {
+	case <-ctx.Done():
+	case <-ticket.ready:
+	}
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }

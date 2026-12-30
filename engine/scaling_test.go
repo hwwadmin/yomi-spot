@@ -218,18 +218,31 @@ func TestBidAndBindingExpiry(t *testing.T) {
 	}
 }
 
+func TestRecoveryGrantBudget(t *testing.T) {
+	r := protocol.Route{Queue: "q"}
+	routeLimits := []protocol.RouteUsage{{Route: r, Slots: 8}}
+	g := task.Grant{Session: protocol.Session{Worker: protocol.WorkerID{Source: protocol.Spot}}, Allowance: protocol.Allowance{Capacity: protocol.Capacity{Routes: []protocol.Route{r}, Slots: 2}, Quota: 2, RouteQuotas: []protocol.RouteUsage{{Route: r, Slots: 2}}}}
+	for _, tc := range []struct{ missing, want int }{{0, 2}, {3, 5}, {7, 8}} {
+		a := task.Allocation{SpotQuota: 8, RouteQuotas: routeLimits, Grants: []task.Grant{g}}
+		boundGrants(&a, tc.missing)
+		if a.SpotQuota != tc.want || a.RouteQuotas[0].Slots != tc.want || routeLimits[0].Slots != 8 || a.Grants[0].Allowance.Quota != 2 {
+			t.Fatal(tc, a)
+		}
+	}
+}
+
 func TestStableGrantBudgetAndInventory(t *testing.T) {
 	r := protocol.Route{Queue: "q"}
 	demand := []protocol.RouteUsage{{Route: r, Slots: 10000}}
 	g := task.Grant{Session: protocol.Session{Worker: protocol.WorkerID{Source: protocol.Spot}}, Allowance: protocol.Allowance{Capacity: protocol.Capacity{Routes: []protocol.Route{r}, Slots: 2}, Quota: 2, RouteQuotas: []protocol.RouteUsage{{Route: r, Slots: 2}}}}
 	a := task.Allocation{SpotQuota: 10000, RouteQuotas: demand, Grants: []task.Grant{g}}
-	boundGrants(&a)
+	boundGrants(&a, 0)
 	if a.SpotQuota != 2 || a.RouteQuotas[0].Slots != 2 || demand[0].Slots != 10000 {
 		t.Fatal(a, demand)
 	}
 	a.SpotQuota = 1
 	a.RouteQuotas[0].Slots = 1
-	boundGrants(&a)
+	boundGrants(&a, 0)
 	if a.SpotQuota != 1 {
 		t.Fatal("raised ceiling")
 	}

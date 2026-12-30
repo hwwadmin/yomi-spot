@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -71,6 +72,39 @@ func seedProcessHistory(t *testing.T, f *fixture, ids []string, dynamic string) 
 	snap, err := s.Read(f.ctx, pool)
 	check(t, err)
 	t.Logf("seeded=%d restored=%d", len(ids)*n, len(snap.Sessions))
+}
+
+// 区分进程内不同来源的准入排队和拿到名额后的耗时。只在排空后汇总。
+type claimCohort struct {
+	workers, committed, conflicts, fallback int
+	wait, service                           []time.Duration
+}
+
+func (c *claimCohort) add(s timings) {
+	c.workers++
+	c.committed += s.Committed
+	c.conflicts += s.Conflicts
+	c.fallback += s.Fallback
+	c.wait = append(c.wait, s.Calls["claimed/wait"]...)
+	c.service = append(c.service, s.Calls["claimed/outside-wait"]...)
+}
+
+func (c *claimCohort) log(t *testing.T, child int, source protocol.Source) {
+	stats := func(d []time.Duration) (mean, p99 float64) {
+		if len(d) == 0 {
+			return 0, 0
+		}
+		slices.Sort(d)
+		var sum time.Duration
+		for _, v := range d {
+			sum += v
+		}
+		return float64(sum) / float64(len(d)) / 1e6, float64(d[(len(d)*99-1)/100]) / 1e6
+	}
+	w, wp := stats(c.wait)
+	s, sp := stats(c.service)
+	t.Logf("cohort child=%d source=%s workers=%d commits=%d claims=%d conflicts=%d fallback=%d wait_ms=%.3f wait_p99_ms=%.3f service_ms=%.3f service_p99_ms=%.3f",
+		child, source, c.workers, c.committed, len(c.wait), c.conflicts, c.fallback, w, wp, s, sp)
 }
 
 func logProcessTail(t *testing.T, calls map[string][]time.Duration) {

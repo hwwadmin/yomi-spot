@@ -53,6 +53,7 @@ type processConfig struct {
 	IDs         []string
 }
 type timings struct {
+	Source                         protocol.Source
 	Calls                          map[string][]time.Duration
 	Failures                       map[string]int
 	Committed, Parallel, Conflicts int
@@ -60,8 +61,9 @@ type timings struct {
 }
 type measuredSource struct {
 	tableworker.Source
-	mu       sync.Mutex
-	draining bool
+	mu         sync.Mutex
+	draining   bool
+	generation uint64
 	timings
 }
 
@@ -98,6 +100,9 @@ func (s *measuredSource) Claim(ctx context.Context, r task.ClaimRequest) (task.C
 	v, err := s.Source.Claim(pgqueue.MeasureClaim(ctx, &st), r)
 	elapsed := time.Since(start)
 	s.mu.Lock()
+	if recovery.enabled {
+		s.recoveryClaim(start, elapsed, r, v, err, st)
+	}
 	if !r.LookupOnly {
 		addStages(s.Calls, st)
 		if v.Decision == task.Applied && err == nil && v.Execution != nil {
@@ -153,6 +158,9 @@ func (s *measuredSource) ResolveCommit(ctx context.Context, id task.ExecutionID)
 	s.Calls[key] = append(s.Calls[key], time.Since(start))
 	if d == task.Applied {
 		s.Committed++
+		if recovery.enabled {
+			recoveryAdd(time.Now().Unix(), recoveryBin{Committed: 1})
+		}
 	}
 	return d, err
 }
@@ -167,6 +175,9 @@ func (s *measuredSource) Commit(ctx context.Context, c task.Completion) (task.De
 	s.Calls[key] = append(s.Calls[key], time.Since(start))
 	if d == task.Applied {
 		s.Committed++
+		if recovery.enabled {
+			recoveryAdd(time.Now().Unix(), recoveryBin{Committed: 1})
+		}
 	}
 	return d, err
 }
@@ -205,6 +216,7 @@ func TestWorkerProcessChild(t *testing.T) {
 	f := fixture{name: c.Schema + ".orders", table: table}
 	f.loadQuery()
 	f.bindOrders()
+	profile := processProfile(t)
 	var group sync.WaitGroup
 	var runners []worker.Worker
 	var sources []*measuredSource
@@ -212,12 +224,8 @@ func TestWorkerProcessChild(t *testing.T) {
 		src, err := tableworker.OpenSingle(t.Context(), b, f.table, f.mapping, func(ctx context.Context, n int) (int, error) {
 			x, _ := worker.ExecutionFrom(ctx)
 			x.TryReport(ctx, task.Progress{Stage: "work", Total: 2, Completed: 1})
-			wait := 20 * time.Millisecond
-			if n%20 == 1 {
-				wait = 2300 * time.Millisecond
-			}
 			select {
-			case <-time.After(wait):
+			case <-time.After(profile.work(n)):
 				return n, nil
 			case <-ctx.Done():
 				return 0, ctx.Err()
@@ -236,6 +244,7 @@ func TestWorkerProcessChild(t *testing.T) {
 			binding.Control, err = controlhttp.NewClient(c.URL, &http.Client{Transport: instanceTransport{transport, id}})
 			check(t, err)
 		}
+		m.timings.Source = binding.Config.Source
 		binding.Control = &measuredControl{Control: binding.Control, source: m}
 		group.Go(func() {
 			if err := w.Run(t.Context(), binding); err != nil {
@@ -244,6 +253,8 @@ func TestWorkerProcessChild(t *testing.T) {
 		})
 	}
 	_, _ = io.Copy(io.Discard, os.Stdin)
+	load := db.Stats()
+	fmt.Println("load_pool", load.WaitCount, load.WaitDuration.Nanoseconds(), load.InUse)
 	for _, src := range sources {
 		src.mu.Lock()
 		src.draining = true
@@ -259,6 +270,7 @@ func TestWorkerProcessChild(t *testing.T) {
 		})
 	}
 	group.Wait()
+	recoveryDump(t)
 	stats := db.Stats()
 	fmt.Println("pool_stats", stats.MaxOpenConnections, stats.WaitCount, stats.WaitDuration.Nanoseconds(), stats.InUse)
 	for _, m := range sources {
@@ -304,6 +316,10 @@ func TestWorkerProcessLoad(t *testing.T) {
 	if n < 100 || n%100 != 0 || procs < 2 || each <= 0 || pct < 0 || pct > 100 || duration <= 0 {
 		t.Fatal("invalid process load")
 	}
+	profile := processProfile(t)
+	if profile != "" {
+		t.Logf("profile=%s", profile)
+	}
 	f := setup(t, true)
 	f.loadQuery()
 	f.scheduler()
@@ -324,6 +340,10 @@ func TestWorkerProcessLoad(t *testing.T) {
 		}
 		spots := procs*each - residents
 		cfg.Pool.Spot = &engine.SpotConfig{Scaling: engine.ScalingPolicy{MaxSpotNodes: spots, Limits: engine.ScalingLimits{MaxCreatePerStep: 24, MaxPurchasesPerHour: spots}, Windows: engine.ScalingWindows{RequiredSamples: 1}}}
+		if profile != "" {
+			// 分档实验一次准备模拟节点。注册和放行仍走真实控制器。
+			cfg.Pool.Spot.Scaling.Limits.MaxCreatePerStep = spots
+		}
 		cfg.Providers = []engine.ProviderBinding{{Profile: provider.Profile{Scope: provider.Scope{Provider: "fake", Account: "test", Region: "local"}, Candidates: []provider.Candidate{{Key: "cpu", Slots: 1, Zone: "test", MachineType: "test", Bid: provider.Bid{Mode: provider.PlatformDefault}}}}, Provider: &cloud}}
 		cfg.Pool.Claims.ResidentResponseTimeout = 8 * time.Second
 		cfg.Engine.Timing.ReconcileInterval = 2 * time.Second
@@ -395,6 +415,13 @@ func TestWorkerProcessLoad(t *testing.T) {
 	logs := make([]bytes.Buffer, procs)
 	var processes sync.WaitGroup
 	defer func() { cancel(); processes.Wait() }()
+	// 仅改变身份到进程的分布。默认仍将全部常驻身份放在队首。
+	if os.Getenv("YOMI_SPOT_LOAD_STRIPE") == "1" {
+		original := slices.Clone(ids)
+		for i, id := range original {
+			ids[(i%procs)*each+i/procs] = id
+		}
+	}
 	for i := 0; i < procs; i++ {
 		data, err := json.Marshal(processConfig{Schema: f.b.Schema, URL: srv.URL, Cert: srv.Certificate().Raw, IDs: ids[i*each : (i+1)*each]})
 		check(t, err)
@@ -445,6 +472,7 @@ func TestWorkerProcessLoad(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Logf("registered=%d paused=%d elapsed=%v", sessions, paused, time.Since(registered))
+	before := processSQLStats(t, db)
 	check(t, ctrl.SetMaintenance(ctx, pool, false))
 	start := time.Now()
 	// 只检查最终对账会漏掉授权失效后整池停摆。逐窗口检查持续有积压时的真实写回。
@@ -453,6 +481,12 @@ func TestWorkerProcessLoad(t *testing.T) {
 	window := time.NewTicker(30 * time.Second)
 	defer window.Stop()
 	previous := 0
+	var steady <-chan time.Time
+	var warmDone int
+	var warmAt time.Time
+	if profile != "" && duration >= 30*time.Second {
+		steady = time.After(15 * time.Second)
+	}
 	var restart <-chan time.Time
 	fault := os.Getenv("YOMI_SPOT_RESTART")
 	if fault != "" && fault != "0" {
@@ -460,6 +494,15 @@ func TestWorkerProcessLoad(t *testing.T) {
 			t.Fatal("restart requires dynamic load, 1 for >=30s or lease for >=90s")
 		}
 		restart = time.After(duration / 2)
+	}
+	anchor := start.Add(duration / 2)
+	bins := make(map[int64]recoveryBin)
+	states := make(map[int64]recoverySample)
+	var probe <-chan time.Time
+	if recovery.enabled {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		probe = ticker.C
 	}
 	var beforeRestart int
 	var blockedEpoch int64
@@ -469,6 +512,14 @@ running:
 		select {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
+		case <-probe:
+			now := time.Now()
+			if delta := now.Sub(anchor); delta >= -6*time.Second && delta <= 40*time.Second {
+				states[now.Unix()] = recoveryProbe(t, ctx, db, f.b.Schema)
+			}
+		case <-steady:
+			warmAt = time.Now()
+			check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM "+f.name+" WHERE done").Scan(&warmDone))
 		case <-restart:
 			check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM "+f.name+" WHERE done").Scan(&beforeRestart))
 			if beforeRestart == 0 || beforeRestart >= n/100*pct {
@@ -480,6 +531,7 @@ running:
 				continue
 			}
 			cut := time.Now()
+			anchor = cut
 			check(t, ctrl.Close())
 			cfg.Engine.ControllerID = "replacement"
 			next, err := pghost.StartMapped(f.ctx, cfg, f.table, pgqueue.Mapping[int, int]{Definition: def})
@@ -488,6 +540,12 @@ running:
 			publish()
 			t.Logf("restarted after %d commits, control outage=%s", beforeRestart, time.Since(cut))
 		case <-until.C:
+			if !warmAt.IsZero() {
+				end := time.Now()
+				var completed int
+				check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM "+f.name+" WHERE done").Scan(&completed))
+				t.Logf("steady from=%d to=%d seconds=%.4f per_s=%.3f", warmDone, completed, end.Sub(warmAt).Seconds(), float64(completed-warmDone)/end.Sub(warmAt).Seconds())
+			}
 			break running
 		case <-window.C:
 			var done int
@@ -506,6 +564,9 @@ running:
 	processes.Wait()
 	elapsed := time.Since(start)
 	t.Logf("drain=%v", time.Since(drain))
+	if before != nil {
+		processSQLStats(t, db).logDelta(t, before)
+	}
 	var epoch, revision int64
 	check(t, db.QueryRow("SELECT epoch,revision FROM "+f.state.Schema+".pools WHERE namespace=$1 AND pool=$2", pool.Namespace, pool.Name).Scan(&epoch, &revision))
 	t.Logf("controller epoch=%d revision=%d", epoch, revision)
@@ -517,7 +578,21 @@ running:
 	failures := map[string]int{}
 	calls := map[string][]time.Duration{}
 	for i := range logs {
+		bySource := make(map[protocol.Source]*claimCohort)
 		for _, line := range strings.Split(logs[i].String(), "\n") {
+			if data, ok := strings.CutPrefix(line, "recovery_bins "); ok {
+				var child map[int64]recoveryBin
+				check(t, json.Unmarshal([]byte(data), &child))
+				for sec, b := range child {
+					mergeRecovery(bins, sec, b)
+				}
+			}
+			if data, ok := strings.CutPrefix(line, "load_pool "); ok {
+				var count, ns, used int64
+				_, err := fmt.Sscan(data, &count, &ns, &used)
+				check(t, err)
+				t.Logf("before drain child=%d waits=%d total_ms=%.3f in_use=%d", i, count, float64(ns)/1e6, used)
+			}
 			if data, ok := strings.CutPrefix(line, "pool_stats "); ok {
 				var connections, inUse int
 				var count, ns int64
@@ -535,6 +610,10 @@ running:
 			if data, ok := strings.CutPrefix(line, "worker_stats "); ok {
 				var st timings
 				check(t, json.Unmarshal([]byte(data), &st))
+				if bySource[st.Source] == nil {
+					bySource[st.Source] = &claimCohort{}
+				}
+				bySource[st.Source].add(st)
 				samples++
 				if st.Committed > 0 {
 					active++
@@ -554,7 +633,11 @@ running:
 				}
 			}
 		}
+		for source, c := range bySource {
+			c.log(t, i, source)
+		}
 	}
+	logRecovery(t, anchor, bins, states)
 	controlMu.Lock()
 	for op, d := range controlTimes {
 		calls[op] = slices.Clone(d)

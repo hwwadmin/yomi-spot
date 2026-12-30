@@ -65,20 +65,21 @@ type Pending struct {
 // 只有已确认停领的收尾占用可以按实际路由扣除。先匹配常驻，再匹配就绪及在途竞价。
 // 每次恢复或试排均重新匹配共享槽和在途工作。没有可满足的候选时保留缺口并报告阻塞。
 type Decision struct {
-	SampleID       string
-	DemandSlots    int
-	FinishingSlots int
-	TargetSlots    int
-	SpotQuota      int
-	MissingSlots   int
-	RouteQuotas    []protocol.RouteUsage
-	MissingByRoute []protocol.RouteUsage
-	Quotas         map[protocol.Session]SessionQuota
-	Create         []Placement
-	Resume         []protocol.Session
-	Drain          []protocol.Session
-	Recycle        []protocol.Session
-	Blockers       []string
+	SampleID        string
+	DemandSlots     int
+	FinishingSlots  int
+	UnassignedSlots int // 仅用于单路由授权收紧，不影响扩缩容、停领或单机配额。
+	TargetSlots     int
+	SpotQuota       int
+	MissingSlots    int
+	RouteQuotas     []protocol.RouteUsage
+	MissingByRoute  []protocol.RouteUsage
+	Quotas          map[protocol.Session]SessionQuota
+	Create          []Placement
+	Resume          []protocol.Session
+	Drain           []protocol.Session
+	Recycle         []protocol.Session
+	Blockers        []string
 }
 
 // SessionQuota 同时限定本机总额及各路由份额，保留只能由特定机器承接的工作所需的槽位。

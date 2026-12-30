@@ -3,6 +3,7 @@ package execution
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"reflect"
 	"slices"
 	"sync"
@@ -24,6 +25,7 @@ type Handler func(context.Context, task.Execution, []byte, func(context.Context,
 // Executor 串行发起领取。已取得的执行各自管理续期和收尾，不阻塞下一次领取。
 type Executor struct {
 	Observe                                  func(string, task.Execution, task.Outcome) // 只在启动前设置。
+	SpreadFirstClaim                         bool                                       // 只在启动前配置，竞价会话重新注册后错开首次领取。
 	blocked                                  bool
 	draining                                 bool
 	idleDelay                                time.Duration
@@ -292,6 +294,18 @@ func (e *Executor) available(c protocol.Command) ([]protocol.Route, int) {
 	return routes, batch
 }
 
+// 按新会话 ID 把第一批竞价请求散开。绝不占用领取许可、连接或在途槽位。
+// 等待发生在发起请求前，醒来重读指令、额度及有效期，不为短许可延长截止时间。
+func recoveryDelay(session string, timeout, valid time.Duration) time.Duration {
+	window := min(2*time.Second, timeout/2, valid/4)
+	if window <= 0 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(session))
+	return time.Duration(uint64(window) * uint64(h.Sum32()) >> 32)
+}
+
 func (e *Executor) pull() bool {
 	e.mu.Lock()
 	c := e.command
@@ -312,6 +326,14 @@ func (e *Executor) pull() bool {
 		return false
 	}
 	p := c.Permit
+	if !closing && e.SpreadFirstClaim {
+		e.SpreadFirstClaim = false
+		if delay := recoveryDelay(c.Session.ID, e.limits.ClaimTimeout, p.ExpiresAt.Sub(now)); delay > 0 {
+			e.next = now.Add(delay)
+			e.mu.Unlock()
+			return false
+		}
+	}
 	auth := task.Authority{Session: c.Session, CommandVersion: c.Version, GrantVersion: p.GrantVersion, Mode: p.Mode, ValidUntil: p.ExpiresAt}
 	deadline := now.Add(e.limits.ClaimTimeout)
 	if !closing && deadline.After(p.ExpiresAt) {

@@ -430,6 +430,7 @@ func (w *runtime) session(ctx context.Context, b Bindings, t Timing, reg protoco
 	}
 	w.mu.Lock()
 	e := execution.New(work, b.Tasks, run, limits(w.tuning), t.RenewBefore)
+	e.SpreadFirstClaim = reg.Previous != nil && id.Worker.Source == protocol.Spot
 	if b.Events != nil {
 		e.Observe = func(code string, x task.Execution, out task.Outcome) { emit(b.Events, code, x, out) }
 	}

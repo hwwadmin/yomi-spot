@@ -37,6 +37,25 @@ func add(in *Input, source protocol.Source, name string, slots, busy int) protoc
 	return id
 }
 
+func TestRecoveryUnassignedSlots(t *testing.T) {
+	in := input(100)
+	add(&in, protocol.Resident, "steady", 2, 1)
+	add(&in, protocol.Spot, "known", 3, 2)
+	in.Demand.Groups[0].InFlight += 7
+	d := Default{}.Plan(in)
+	if d.UnassignedSlots != 7 || d.FinishingSlots != 0 {
+		t.Fatal("miscounted old occupancy", d)
+	}
+	in.Demand.Groups[0].InFlight -= 7
+	if got := (Default{}).Plan(in); got.UnassignedSlots != 0 || !reflect.DeepEqual(d.Quotas, got.Quotas) {
+		t.Fatal(got)
+	}
+	in.Demand.Groups = append(in.Demand.Groups, task.GroupDemand{Route: b, InFlight: 3})
+	if got := (Default{}).Plan(in); got.UnassignedSlots != 0 {
+		t.Fatal("combined different routes", got)
+	}
+}
+
 func TestSpotQuotaAcrossHeartbeatSkew(t *testing.T) {
 	in := input(50)
 	add(&in, protocol.Resident, "resident", 1, 0)

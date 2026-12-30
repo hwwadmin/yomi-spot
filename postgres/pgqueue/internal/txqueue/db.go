@@ -237,7 +237,7 @@ func (db DB) RunClaim(ctx context.Context, q protocol.QueueRef, r task.ClaimRequ
 	stats := Trace(ctx)
 	if db.Parallel {
 		start := time.Now()
-		release, err := takeLane(ctx, laneKey{queue: q, source: r.Session.Worker.Source, lookup: r.LookupOnly})
+		release, err := db.takeLane(ctx, laneKey{queue: q, source: r.Session.Worker.Source, lookup: r.LookupOnly})
 		stats.Wait += time.Since(start)
 		if err != nil {
 			return RolledBack, err
@@ -365,7 +365,8 @@ func lockError(err error) error {
 	return err
 }
 
-// 首次锁定任务时一并读取执行与任务，限当前事务、当前尝试使用一次。
+// 首次校验身份时一并读取执行与任务，限当前事务、当前尝试使用一次。
+// Observe 复用同一份快照，但不加行锁。
 type lockedExecution struct {
 	id                  task.ExecutionID
 	job, attempt, token []byte
@@ -412,19 +413,21 @@ func (db DB) Execution(ctx context.Context, q protocol.QueueRef, id task.Executi
 		checkIdentity := query
 		args := []any{t.Key, q.Scope, db.Kind}
 		dest := []any{&t.At}
-		if write {
-			// 执行之间共享授权读锁，避免分配快照与执行权的变化交错。
-			// 只锁当前任务，不读取控制行中的授权文档，不更新池版本。
+		if write || id.TaskID != "" && id.AttemptID != "" {
 			t.locked = &lockedExecution{id: id}
-			query = "SELECT clock_timestamp(),j.data,a.data,a.token FROM " + db.Schema + ".queue_identity i JOIN " + db.Schema + ".control c ON c.pool=$1 JOIN " + db.Schema + ".jobs j ON j.pool=c.pool AND j.task_id=$4 LEFT JOIN " + db.Schema + ".attempts a ON a.pool=j.pool AND a.task_id=j.task_id AND a.id=$5 WHERE i.scope=$2 AND c.kind=$3 FOR UPDATE OF j"
+			query = "SELECT clock_timestamp(),j.data,a.data,a.token FROM " + db.Schema + ".queue_identity i JOIN " + db.Schema + ".control c ON c.pool=$1 JOIN " + db.Schema + ".jobs j ON j.pool=c.pool AND j.task_id=$4 LEFT JOIN " + db.Schema + ".attempts a ON a.pool=j.pool AND a.task_id=j.task_id AND a.id=$5 WHERE i.scope=$2 AND c.kind=$3"
+			if write {
+				query += " FOR UPDATE OF j"
+			}
 			if needsControl {
+				// 执行之间共享授权读锁，避免分配快照与执行权的变化交错。
 				query += " FOR SHARE OF c"
 			}
 			args = append(args, id.TaskID, id.AttemptID)
 			dest = append(dest, &t.locked.job, &t.locked.attempt, &t.locked.token)
 		}
 		err := tx.QueryRowContext(ctx, query, args...).Scan(dest...)
-		if write && errors.Is(err, sql.ErrNoRows) {
+		if t.locked != nil && errors.Is(err, sql.ErrNoRows) {
 			// 区分缺失任务和队列身份不符。任务不存在时交给执行校验返回失权。
 			err = tx.QueryRowContext(ctx, checkIdentity, args[:3]...).Scan(&t.At)
 		}
@@ -510,6 +513,21 @@ func (db DB) once(ctx context.Context, access Access, fn func(context.Context, *
 		level = sql.LevelSerializable
 	}
 	st, _ := ctx.Value(traceKey{}).(*Stats)
+	// 控制锁被安装/撤权事务持有时，普通领取、进度和提交都会在库内阻塞。
+	// 在借连接前限制这组事务。控制写入已有专属连接，不能重复申请。
+	if db.Parallel && db.pinned == nil && access != RenewLease && access != ResolveResult && access != Observe {
+		start := time.Now()
+		release, err := takeControlSlot(ctx, db.Conn)
+		if st != nil {
+			st.Wait += time.Since(start)
+		}
+		if err != nil {
+			return RolledBack, err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 	start := time.Now()
 	// 取消时 database/sql 可能已在后台回滚，Tx.Rollback 返回 ErrTxDone
 	// 并不表示驱动已经退出。显式借用连接，Close 在事务操作结束后才归还。

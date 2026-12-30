@@ -12,9 +12,10 @@ type usage = protocol.RouteUsage
 
 // sample 在所有试排中保持不变。open 不含已经绑定到点名会话的执行。
 type sample struct {
-	total  int
-	open   []usage
-	scalar bool
+	total      int
+	unassigned int // 单路由中尚未计入本轮点名会话的在途数。
+	open       []usage
+	scalar     bool
 }
 
 func readSample(in Input) (sample, string) {
@@ -141,6 +142,10 @@ func readSample(in Input) (sample, string) {
 		if _, err := matching.Free(c.member()); err != nil {
 			return sample{}, "invalid_candidate"
 		}
+	}
+	if len(s.open) == 1 {
+		// flights 已扣除 Included，不能把正在执行的本代任务再留一份额度。
+		s.unassigned = flights[s.open[0].Route]
 	}
 	return s, ""
 }

@@ -14,6 +14,80 @@ import (
 	"github.com/hwwadmin/yomi-spot/task"
 )
 
+// 一个正在 Load 的竞价事务占满小池的普通领取预算。后续同来源请求
+// 应在借连接之前超时，已经在跑的常驻任务仍能续期。释放后重试原请求。
+func TestLaneBudgetDuringBlockedLoad(t *testing.T) {
+	f := setup(t, true)
+	f.table = f.table.WithParallelClaims()
+	f.scheduler()
+	for i := 1; i <= 5; i++ {
+		f.submit(i)
+	}
+	a := f.allocation(1, 1, f.session("r", protocol.Resident), f.session("a", protocol.Spot), f.session("b", protocol.Spot))
+	f.install(a)
+	f.b2.DB.SetMaxOpenConns(4)
+	src := f.source(f.b2, nil)
+	held, err := src.Claim(f.ctx, request(a.Grants[0]))
+	check(t, err)
+	if held.Execution == nil {
+		t.Fatal(held)
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	mark := sync.OnceFunc(func() { close(entered) })
+	load := f.mapping.Load
+	f.mapping.Load = func(ctx context.Context, tx *sql.Tx, row pgqueue.Row) (int, pgqueue.LoadStatus, error) {
+		mark()
+		select {
+		case <-resume:
+			return load(ctx, tx, row)
+		case <-ctx.Done():
+			return 0, "", ctx.Err()
+		}
+	}
+	slow := f.source(f.b2, nil)
+	ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var first task.ClaimResult
+	var firstErr error
+	go func() {
+		defer close(done)
+		first, firstErr = slow.Claim(ctx, request(a.Grants[1]))
+	}()
+	release := sync.OnceFunc(func() { close(resume); <-done })
+	defer release()
+	select {
+	case <-entered:
+	case <-done:
+		t.Fatal(first, firstErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	req := request(a.Grants[2])
+	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	var stats pgqueue.ClaimStats
+	got, err := src.Claim(pgqueue.MeasureClaim(short, &stats), req)
+	stop()
+	if !errors.Is(err, context.DeadlineExceeded) || got.Execution != nil || stats.Wait == 0 || stats.Begin != 0 {
+		t.Fatal("unexpected SQL attempt while waiting for admission", got, err, stats)
+	}
+	next, d, err := src.Renew(ctx, task.Renewal{Execution: *held.Execution, RequestID: "renew"})
+	check(t, err)
+	if d != task.Applied || !next.ExpiresAt.After(held.Execution.ExpiresAt) {
+		t.Fatal("renewal blocked by admission", d)
+	}
+	release()
+	check(t, firstErr)
+	second, err := src.Claim(ctx, req)
+	check(t, err)
+	if first.Execution == nil || second.Execution == nil || first.Execution.ID.TaskID == second.Execution.ID.TaskID {
+		t.Fatal(first, second)
+	}
+	if s := f.b2.DB.Stats(); s.WaitCount != 0 || s.InUse != 0 {
+		t.Fatalf("unexpected pool usage after release: %+v", s)
+	}
+}
+
 // T0001 属于常驻保护前缀，T0002 是首个竞价候选。两个锁都在选行前释放。
 // 先过滤再 OFFSET 会误跳到 T0004，丢弃快照提示则会拿到 T0002。
 func TestParallelClaimProtectedSnapshot(t *testing.T) {

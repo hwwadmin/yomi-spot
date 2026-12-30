@@ -15,7 +15,7 @@ type fit struct {
 }
 
 func (s sample) fit(in Input) (fit, error) {
-	d := Decision{SampleID: in.Demand.SampleID, DemandSlots: s.total, Quotas: make(map[protocol.Session]SessionQuota)}
+	d := Decision{SampleID: in.Demand.SampleID, DemandSlots: s.total, UnassignedSlots: s.unassigned, Quotas: make(map[protocol.Session]SessionQuota)}
 	var residents, spots []matching.Member
 	var ids []protocol.Session
 	var pinned []usage
