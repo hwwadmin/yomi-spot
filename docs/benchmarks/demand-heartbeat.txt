@@ -1,0 +1,139 @@
+=== base ===
+=== RUN   TestWorkerProcessLoad
+    process_load_test.go:343: controller start=272.045984ms
+    process_load_test.go:367: cold start nodes=490 elapsed=40.408430398s
+    process_load_test.go:447: registered=500 paused=500 elapsed=816.109492ms
+    process_load_test.go:495: window elapsed=30s done=10779 delta=10779
+    process_load_test.go:495: window elapsed=1m0s done=18705 delta=7926
+    process_load_test.go:495: window elapsed=1m30s done=30051 delta=11346
+    process_load_test.go:495: window elapsed=2m0s done=43139 delta=13088
+    process_load_test.go:495: window elapsed=2m30s done=56966 delta=13827
+    process_load_test.go:495: window elapsed=3m0s done=72865 delta=15899
+    process_load_test.go:495: window elapsed=3m30s done=82026 delta=9161
+    process_load_test.go:495: window elapsed=4m0s done=93946 delta=11920
+    process_load_test.go:495: window elapsed=4m30s done=109504 delta=15558
+    process_load_test.go:495: window elapsed=5m0s done=123068 delta=13564
+    process_load_test.go:489: restarted after 123072 commits, control outage=619.464898ms
+    process_load_test.go:495: window elapsed=5m30s done=136398 delta=13330
+    process_load_test.go:495: window elapsed=6m0s done=151007 delta=14609
+    process_load_test.go:495: window elapsed=6m30s done=160761 delta=9754
+    process_load_test.go:495: window elapsed=7m0s done=166416 delta=5655
+    process_load_test.go:495: window elapsed=7m30s done=169955 delta=3539
+    process_load_test.go:495: window elapsed=8m0s done=170616 delta=661
+    process_load_test.go:495: window elapsed=8m30s done=170642 delta=26
+    process_load_test.go:495: window elapsed=9m0s done=171433 delta=791
+    process_load_test.go:495: window elapsed=9m30s done=172535 delta=1102
+    process_load_test.go:508: drain=2.252022698s
+    process_load_test.go:511: controller epoch=2 revision=3032
+    process_load_test.go:526: drained child=0 in_use=0 waits=4755 cumulative=31.889627035s
+    process_load_test.go:526: drained child=1 in_use=0 waits=0 cumulative=0s
+    process_load_test.go:526: drained child=2 in_use=0 waits=1 cumulative=13.032762ms
+    process_load_test.go:526: drained child=3 in_use=0 waits=0 cumulative=0s
+    process_load_test.go:526: drained child=4 in_use=0 waits=2 cumulative=2.651522ms
+    process_load_test.go:569: worker pools=5 total limit=60 waits=4758 cumulative wait=31.905311319s
+    process_load_test.go:570: parallel=187583 conflicts=28099 revoked=348 fallback=6173 protected=167591
+    process_load_test.go:573: per-worker commits min=271 p50=312 max=2147
+    process_load_test.go:577: claim/write n=195389 p50=2.341825ms p95=13.152747ms p99=27.56161ms max=351.768715ms
+    process_load_test.go:577: claim/begin n=195389 p50=258.506µs p95=2.881612ms p99=9.221898ms max=101.923705ms
+    process_load_test.go:577: claim/load n=195389 p50=443.82µs p95=3.036417ms p99=9.300178ms max=64.329022ms
+    process_load_test.go:577: claim/read n=195389 p50=2.525703ms p95=12.658624ms p99=23.937666ms max=121.578466ms
+    process_load_test.go:577: heartbeat-gap n=455682 p50=499.931149ms p95=524.652044ms p99=1.742553177s max=40.86245284s
+    process_load_test.go:577: commit n=174883 p50=14.568539ms p95=60.813134ms p99=135.534739ms max=1.960084605s
+    process_load_test.go:577: claimed/outside-wait n=174879 p50=20.610219ms p95=76.554553ms p99=155.673527ms max=2.452694681s
+    process_load_test.go:577: claim/wait n=195389 p50=887.594617ms p95=2.222488939s p99=3.437720346s max=5.009916293s
+    process_load_test.go:577: commit/unknown n=12 p50=1.772402261s p95=1.960088256s p99=1.960088256s max=1.960088256s
+    process_load_test.go:577: resolve/not_applied n=12 p50=9.419446ms p95=171.561818ms p99=171.561818ms max=171.561818ms
+    process_load_test.go:577: renew/applied n=8774 p50=10.399776ms p95=44.502008ms p99=101.133271ms max=470.775683ms
+    process_load_test.go:577: claim n=195389 p50=910.161812ms p95=2.283832818s p99=3.534005393s max=5.067940714s
+    process_load_test.go:577: claim/bind n=195389 p50=4.510326ms p95=27.932264ms p99=74.355013ms max=1.248235942s
+    process_load_test.go:577: resolve n=12 p50=9.416778ms p95=171.556224ms p99=171.556224ms max=171.556224ms
+    process_load_test.go:577: /register n=1000 p50=215.292571ms p95=512.454644ms p99=522.375278ms max=666.099589ms
+    process_load_test.go:577: /heartbeat n=462061 p50=140.179µs p95=28.039171ms p99=4.45016124s max=5.091999073s
+    process_load_test.go:577: lookup n=1791 p50=709.049029ms p95=5.000843152s p99=5.005087781s max=5.035222287s
+    process_load_test.go:577: claimed n=174879 p50=913.691217ms p95=2.16456708s p99=3.229296432s max=5.043839921s
+    process_load_test.go:577: progress n=174871 p50=10.255126ms p95=52.905712ms p99=150.356928ms max=5.001576099s
+    process_load_test.go:577: commit/applied n=174871 p50=14.572473ms p95=60.7762ms p99=135.088497ms max=1.906684408s
+    process_load_test.go:577: renew n=8774 p50=10.398197ms p95=44.499479ms p99=101.129852ms max=470.774106ms
+    process_load_test.go:577: claim/tx-commit n=195389 p50=4.672947ms p95=24.415319ms p99=51.681406ms max=515.508081ms
+    process_load_test.go:577: heartbeat-client n=462061 p50=1.772526ms p95=42.046613ms p99=4.56426735s max=5.109764588s
+    process_load_test.go:577: /leave n=500 p50=3.293596071s p95=5.001180176s p99=5.003140186s max=5.01621982s
+    process_load_test.go:577: claimed/wait n=174879 p50=890.005035ms p95=2.108969211s p99=3.151081945s max=4.968190063s
+    process_load_test.go:577: claim/decide n=195389 p50=13.536µs p95=67.248µs p99=273.173µs max=33.674077ms
+    process_metrics_test.go:87: tail heartbeat-client over1s=10404 over2s=5306
+    process_metrics_test.go:87: tail heartbeat-gap over1s=9308 over2s=3319
+    process_metrics_test.go:87: tail claimed over1s=71430 over2s=11440
+    process_metrics_test.go:87: tail renew over1s=0 over2s=0
+    process_metrics_test.go:95: claimed total=48h37m38.824590257s wait=47h9m34.529189896s share=96.98%
+    process_load_test.go:583: load=500000/5/100/100/10m elapsed=10m2.252983364s sessions=500 active=500 calls_with_error=map[claim/57014:78 claim/canceled:391 claim/grant_invalid:18887 claim/other:3 claim/timeout:996 commit/57014:5 commit/timeout:6 drain/claim/57014:1 drain/claim/canceled:137 drain/claim/other:1 drain/commit/timeout:1 heartbeat-client/other:756 heartbeat-client/register_required:1119 heartbeat-client/unavailable:4004 lookup/57014:22 lookup/timeout:162 progress/57014:1] lost=0 confirmed=174871 done=174871 rate=290.36/s distinct=174871 live=0 invalid=0 submitted=174871
+    process_load_test.go:591: unexpected inventory after drain {0 0 10 0 0 0 0 0 0 0 156 490 490 490 0 1 0 0xca08460060}
+--- FAIL: TestWorkerProcessLoad (647.72s)
+FAIL
+
+=== fixed ===
+=== RUN   TestWorkerProcessLoad
+    process_load_test.go:343: controller start=215.62302ms
+    process_load_test.go:367: cold start nodes=490 elapsed=41.108976853s
+    process_load_test.go:447: registered=500 paused=500 elapsed=1.801758012s
+    process_load_test.go:495: window elapsed=30s done=5804 delta=5804
+    process_load_test.go:495: window elapsed=1m0s done=11368 delta=5564
+    process_load_test.go:495: window elapsed=1m30s done=19540 delta=8172
+    process_load_test.go:495: window elapsed=2m0s done=29340 delta=9800
+    process_load_test.go:495: window elapsed=2m30s done=40269 delta=10929
+    process_load_test.go:495: window elapsed=3m0s done=52424 delta=12155
+    process_load_test.go:495: window elapsed=3m30s done=60448 delta=8024
+    process_load_test.go:495: window elapsed=4m0s done=72161 delta=11713
+    process_load_test.go:495: window elapsed=4m30s done=87296 delta=15135
+    process_load_test.go:495: window elapsed=5m0s done=97914 delta=10618
+    process_load_test.go:489: restarted after 97916 commits, control outage=656.564933ms
+    process_load_test.go:495: window elapsed=5m30s done=105098 delta=7184
+    process_load_test.go:495: window elapsed=6m0s done=115405 delta=10307
+    process_load_test.go:495: window elapsed=6m30s done=127020 delta=11615
+    process_load_test.go:495: window elapsed=7m0s done=139283 delta=12263
+    process_load_test.go:495: window elapsed=7m30s done=151072 delta=11789
+    process_load_test.go:495: window elapsed=8m0s done=158475 delta=7403
+    process_load_test.go:495: window elapsed=8m30s done=163708 delta=5233
+    process_load_test.go:495: window elapsed=9m0s done=170509 delta=6801
+    process_load_test.go:495: window elapsed=9m30s done=176690 delta=6181
+    process_load_test.go:508: drain=2.893055622s
+    process_load_test.go:511: controller epoch=2 revision=1386
+    process_load_test.go:526: drained child=0 in_use=0 waits=9525 cumulative=1m25.595531193s
+    process_load_test.go:526: drained child=1 in_use=0 waits=0 cumulative=0s
+    process_load_test.go:526: drained child=2 in_use=0 waits=0 cumulative=0s
+    process_load_test.go:526: drained child=3 in_use=0 waits=0 cumulative=0s
+    process_load_test.go:526: drained child=4 in_use=0 waits=0 cumulative=0s
+    process_load_test.go:569: worker pools=5 total limit=60 waits=9525 cumulative wait=1m25.595531193s
+    process_load_test.go:570: parallel=206454 conflicts=26026 revoked=0 fallback=49 protected=182420
+    process_load_test.go:573: per-worker commits min=303 p50=323 max=2448
+    process_load_test.go:577: renew n=9114 p50=15.090976ms p95=67.774125ms p99=131.399321ms max=488.271411ms
+    process_load_test.go:577: claim/bind n=207374 p50=4.645381ms p95=30.863819ms p99=75.704681ms max=564.893496ms
+    process_load_test.go:577: heartbeat-client n=601940 p50=1.833313ms p95=22.908174ms p99=68.505972ms max=1.372566841s
+    process_load_test.go:577: renew/applied n=9114 p50=15.094166ms p95=67.776796ms p99=131.401617ms max=488.27619ms
+    process_load_test.go:577: commit/applied n=182232 p50=18.972656ms p95=73.276669ms p99=132.953671ms max=572.108014ms
+    process_load_test.go:577: lookup n=887 p50=473.180142ms p95=1.315220515s p99=1.426513619s max=1.505871658s
+    process_load_test.go:577: /register n=1000 p50=640.665581ms p95=1.109342424s p99=1.170321636s max=1.196919733s
+    process_load_test.go:577: /heartbeat n=601940 p50=125.248µs p95=8.599807ms p99=48.341868ms max=1.352907962s
+    process_load_test.go:577: claim/read n=207374 p50=2.464312ms p95=14.981887ms p99=29.990722ms max=248.327455ms
+    process_load_test.go:577: claimed/outside-wait n=182242 p50=25.600157ms p95=88.454814ms p99=151.132069ms max=812.883954ms
+    process_load_test.go:577: claim/wait n=207374 p50=1.134933795s p95=2.611569367s p99=3.231754351s max=4.291806011s
+    process_load_test.go:577: progress n=182232 p50=13.687494ms p95=62.351232ms p99=118.927874ms max=569.375048ms
+    process_load_test.go:577: /leave n=500 p50=126.847395ms p95=892.76345ms p99=917.158306ms max=932.70825ms
+    process_load_test.go:577: claimed n=182242 p50=1.153545179s p95=2.658198202s p99=3.262083128s max=4.372269026s
+    process_load_test.go:577: commit n=182232 p50=18.967843ms p95=73.271546ms p99=132.952219ms max=572.106258ms
+    process_load_test.go:577: claim/begin n=207374 p50=257.7µs p95=3.910959ms p99=11.931574ms max=226.436141ms
+    process_load_test.go:577: claim n=207374 p50=1.163268145s p95=2.665975517s p99=3.299408447s max=4.372276652s
+    process_load_test.go:577: claim/decide n=207374 p50=14.694µs p95=44.705µs p99=192.541µs max=28.201774ms
+    process_load_test.go:577: heartbeat-gap n=599471 p50=499.982003ms p95=520.728372ms p99=558.337082ms max=4.755926643s
+    process_load_test.go:577: claim/tx-commit n=207374 p50=7.446902ms p95=42.395883ms p99=78.235992ms max=445.839609ms
+    process_load_test.go:577: claim/load n=207374 p50=416.28µs p95=3.625548ms p99=11.120441ms max=66.030417ms
+    process_load_test.go:577: claim/write n=207374 p50=2.31399ms p95=15.849862ms p99=33.379688ms max=364.708738ms
+    process_load_test.go:577: claimed/wait n=182242 p50=1.124089632s p95=2.600388511s p99=3.187784318s max=4.291806011s
+    process_metrics_test.go:87: tail heartbeat-client over1s=166 over2s=0
+    process_metrics_test.go:87: tail heartbeat-gap over1s=881 over2s=499
+    process_metrics_test.go:87: tail claimed over1s=107504 over2s=30160
+    process_metrics_test.go:87: tail renew over1s=0 over2s=0
+    process_metrics_test.go:95: claimed total=63h17m50.024363583s wait=61h31m4.981598185s share=97.19%
+    process_load_test.go:583: load=500000/5/100/100/10m elapsed=10m2.894428929s sessions=500 active=500 calls_with_error=map[claim/57014:6 claim/canceled:424 claim/grant_invalid:24238 drain/claim/57014:1 drain/claim/canceled:456 heartbeat-client/other:820 heartbeat-client/register_required:1149] lost=0 confirmed=182232 done=182232 rate=302.26/s distinct=182232 live=0 invalid=0 submitted=182232
+    process_load_test.go:610: recovered submitters=500 commits since fault injection=84316 new generation commits=83981
+    process_load_test.go:615: dynamic workers=500 spot=158811 resident=23421
+--- PASS: TestWorkerProcessLoad (655.88s)
+PASS

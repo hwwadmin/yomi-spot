@@ -1,0 +1,118 @@
+=== ack-base ===
+=== RUN   TestHeartbeatDuringDemandSample
+=== RUN   TestHeartbeatDuringDemandSample/short
+    demand_heartbeat_test.go:146: spot-unchanged sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: resident-ack sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: stopped sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: drain sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: capacity sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: stale-sequence sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: spot-ack sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: interruption sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: wrong-instance sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:174: spot-ack waited 50ms, want 0s, command 2, err <nil>
+    demand_heartbeat_test.go:146: expired sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: wrong-owner sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: restart sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:153: restart worker registration required {{ {{ }  }   0} 0  <nil> 0001-01-01 00:00:00 +0000 UTC } 50ms
+    demand_heartbeat_test.go:153: wrong-instance invalid worker session or message {{ {{ }  }   0} 0  <nil> 0001-01-01 00:00:00 +0000 UTC } 50ms
+=== RUN   TestHeartbeatDuringDemandSample/long
+    demand_heartbeat_test.go:146: spot-unchanged sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: resident-ack sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: stale-sequence sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: capacity sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: wrong-owner sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: spot-ack sample=3s heartbeat=3s
+    demand_heartbeat_test.go:174: spot-ack waited 3s, want 0s, command 2, err <nil>
+    demand_heartbeat_test.go:146: stopped sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: wrong-instance sample=3s heartbeat=3s
+    demand_heartbeat_test.go:153: wrong-instance invalid worker session or message {{ {{ }  }   0} 0  <nil> 0001-01-01 00:00:00 +0000 UTC } 3s
+    demand_heartbeat_test.go:146: drain sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: restart sample=3s heartbeat=3s
+    demand_heartbeat_test.go:153: restart worker registration required {{ {{ }  }   0} 0  <nil> 0001-01-01 00:00:00 +0000 UTC } 3s
+    demand_heartbeat_test.go:146: expired sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: interruption sample=3s heartbeat=3s
+--- FAIL: TestHeartbeatDuringDemandSample (0.00s)
+    --- FAIL: TestHeartbeatDuringDemandSample/short (0.00s)
+    --- FAIL: TestHeartbeatDuringDemandSample/long (0.00s)
+FAIL
+FAIL	github.com/hwwadmin/yomi-spot/engine	2.052s
+FAIL
+
+=== ack-fixed ===
+=== RUN   TestHeartbeatDuringDemandSample
+=== RUN   TestHeartbeatDuringDemandSample/short
+    demand_heartbeat_test.go:146: wrong-owner sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: spot-unchanged sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: stale-sequence sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: resident-ack sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: spot-ack sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: wrong-instance sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: restart sample=50ms heartbeat=0s
+    demand_heartbeat_test.go:146: drain sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: stopped sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: capacity sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: expired sample=50ms heartbeat=50ms
+    demand_heartbeat_test.go:146: interruption sample=50ms heartbeat=50ms
+=== RUN   TestHeartbeatDuringDemandSample/long
+    demand_heartbeat_test.go:146: wrong-owner sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: stale-sequence sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: spot-ack sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: restart sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: wrong-instance sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: resident-ack sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: spot-unchanged sample=3s heartbeat=0s
+    demand_heartbeat_test.go:146: drain sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: stopped sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: capacity sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: interruption sample=3s heartbeat=3s
+    demand_heartbeat_test.go:146: expired sample=3s heartbeat=3s
+--- PASS: TestHeartbeatDuringDemandSample (0.00s)
+    --- PASS: TestHeartbeatDuringDemandSample/short (0.00s)
+    --- PASS: TestHeartbeatDuringDemandSample/long (0.00s)
+PASS
+ok  	github.com/hwwadmin/yomi-spot/engine	1.626s
+
+=== pg-base ===
+=== RUN   TestDemandWithTerminalHistory
+--- PASS: TestDemandWithTerminalHistory (2.92s)
+=== RUN   TestSpotAckDuringBlockedAggregate
+    demand_sample_test.go:132: applied=1 issued=2 latency=0s err=<nil>
+    demand_sample_test.go:132: applied=2 issued=2 latency=1.000462s err=context deadline exceeded
+    demand_sample_test.go:133: context deadline exceeded
+--- FAIL: TestSpotAckDuringBlockedAggregate (4.36s)
+FAIL
+FAIL	github.com/hwwadmin/yomi-spot/postgres/integration	7.985s
+FAIL
+
+=== pg-sql ===
+=== RUN   TestDemandWithTerminalHistory
+--- PASS: TestDemandWithTerminalHistory (1.37s)
+=== RUN   TestSpotAckDuringBlockedAggregate
+    demand_sample_test.go:132: applied=1 issued=2 latency=0s err=<nil>
+    demand_sample_test.go:132: applied=2 issued=2 latency=1.008254s err=context deadline exceeded
+    demand_sample_test.go:133: context deadline exceeded
+--- FAIL: TestSpotAckDuringBlockedAggregate (5.51s)
+FAIL
+FAIL	github.com/hwwadmin/yomi-spot/postgres/integration	9.192s
+FAIL
+
+=== pg-engine ===
+=== RUN   TestDemandWithTerminalHistory
+--- PASS: TestDemandWithTerminalHistory (3.25s)
+=== RUN   TestSpotAckDuringBlockedAggregate
+    demand_sample_test.go:132: applied=1 issued=2 latency=3.5486ms err=<nil>
+    demand_sample_test.go:132: applied=2 issued=2 latency=0s err=<nil>
+--- PASS: TestSpotAckDuringBlockedAggregate (7.43s)
+PASS
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	12.467s
+
+=== pg-fixed ===
+=== RUN   TestDemandWithTerminalHistory
+--- PASS: TestDemandWithTerminalHistory (2.12s)
+=== RUN   TestSpotAckDuringBlockedAggregate
+    demand_sample_test.go:132: applied=1 issued=2 latency=0s err=<nil>
+    demand_sample_test.go:132: applied=2 issued=2 latency=0s err=<nil>
+--- PASS: TestSpotAckDuringBlockedAggregate (3.41s)
+PASS
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	8.215s

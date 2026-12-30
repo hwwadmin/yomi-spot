@@ -24,7 +24,7 @@ func (p *pool) reviewSoon() {
 	}
 }
 
-// 耗时 I/O 不访问成员表。池循环等待期间可处理常规心跳和常驻运行许可的确认。
+// 耗时 I/O 不访问成员表。池循环等待期间可处理常规心跳和已下发运行许可的确认。
 // 抢占、停领、排空和能力变化仍经完整的串行处理。
 func (p *pool) waitIO(fn func() error) error {
 	if p.beats == nil {
@@ -75,7 +75,13 @@ func (e *runtime) heartbeat(ctx context.Context, h protocol.Heartbeat, fn func(*
 		}
 		if busy {
 			m := p.members[h.Session.Worker]
-			if m == nil || !m.alive(time.Now(), p.policy.HeartbeatTimeout) || m.Latest.Phase != h.Phase || !m.stableAck(h) || h.Interruption != nil || m.Latest.Interruption != nil ||
+			// 接管后尚未注册的会话只核对持久身份，返回重注册或拒绝。
+			// 不下发许可，也不在等待采样时修改成员表。
+			if m == nil {
+				result <- fn(p)
+				return
+			}
+			if !m.alive(time.Now(), p.policy.HeartbeatTimeout) || m.Latest.Phase != h.Phase || !m.stableAck(h) || h.Interruption != nil || m.Latest.Interruption != nil ||
 				!reflect.DeepEqual(m.Latest.Offer, h.Offer) {
 				deferToLoop = true
 				result <- nil
@@ -101,13 +107,13 @@ func (e *runtime) heartbeat(ctx context.Context, h protocol.Heartbeat, fn func(*
 	return err
 }
 
-// 连续慢查询时不能让已下发的常驻许可因换版确认排队而被误判超时。
-// 会话身份、序号和版本单调性仍由正常心跳处理核对。
+// 确认当前运行许可不改变参与采样的成员或收尾集合。两种来源都可在
+// 采样期间确认，首次就绪仍由部署检查分流，身份和序号仍由正常心跳核对。
 func (m *member) stableAck(h protocol.Heartbeat) bool {
 	if m.Latest.Applied == h.Applied {
 		return true
 	}
-	return m.ID.Worker.Source == protocol.Resident && h.Phase == protocol.Ready &&
+	return h.Phase == protocol.Ready &&
 		m.Issued.Intent == protocol.Run && m.Issued.Permit != nil &&
 		h.Applied.Version == m.Issued.Version && !h.Applied.ClaimsStopped && !h.Applied.Drained
 }

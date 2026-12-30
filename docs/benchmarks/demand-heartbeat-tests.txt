@@ -1,0 +1,77 @@
+=== SDK benchmark | base then fixed | isolated test DB ===
+goos: windows
+goarch: amd64
+pkg: github.com/hwwadmin/yomi-spot/postgres/integration
+cpu: Intel(R) Core(TM) Ultra 7 255H
+BenchmarkMappedSample/300000-history-200000-16         	       4	1135106100 ns/op	   25896 B/op	     266 allocs/op
+PASS
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	38.994s
+base bench exit 0
+goos: windows
+goarch: amd64
+pkg: github.com/hwwadmin/yomi-spot/postgres/integration
+cpu: Intel(R) Core(TM) Ultra 7 255H
+BenchmarkMappedSample/300000-history-200000-16         	       4	 345963550 ns/op	   28656 B/op	     269 allocs/op
+PASS
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	5.715s
+fixed bench exit 0
+
+=== SDK benchmark | pg_stat_statements ===
+run,calls,mean_ms,min_ms,max_ms,temp_blks_written,shared_blks_read
+base,4,1104.855,829.332,1297.864,124996,76008
+fixed,4,334.472,324.831,351.552,6180,75252
+
+=== seven selected tests | count=5 ===
+ok  	github.com/hwwadmin/yomi-spot/engine	0.146s
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	58.229s
+repeat exit 0
+
+=== seven selected tests | Linux amd64 -race -count=3 ===
+ok  	github.com/hwwadmin/yomi-spot/engine	1.171s
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	16.795s
+
+=== Full suite ===
+ok  	github.com/hwwadmin/yomi-spot/controlhttp	3.999s
+ok  	github.com/hwwadmin/yomi-spot/deploy	14.579s
+ok  	github.com/hwwadmin/yomi-spot/engine	0.089s
+ok  	github.com/hwwadmin/yomi-spot/engine/internal/planner	0.083s
+ok  	github.com/hwwadmin/yomi-spot/engine/internal/reconcile	0.132s
+ok  	github.com/hwwadmin/yomi-spot/engine/internal/session	0.094s
+?   	github.com/hwwadmin/yomi-spot/examples/artifacts	[no test files]
+?   	github.com/hwwadmin/yomi-spot/examples/artifacts/contract	[no test files]
+?   	github.com/hwwadmin/yomi-spot/examples/minimal	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/examples/mixed	4.002s
+ok  	github.com/hwwadmin/yomi-spot/integration	12.821s
+?   	github.com/hwwadmin/yomi-spot/internal/httpjson	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/internal/matching	0.091s
+?   	github.com/hwwadmin/yomi-spot/internal/receipt	[no test files]
+?   	github.com/hwwadmin/yomi-spot/internal/testkit	[no test files]
+?   	github.com/hwwadmin/yomi-spot/internal/watch	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/managementhttp	0.203s
+ok  	github.com/hwwadmin/yomi-spot/protocol	0.111s
+?   	github.com/hwwadmin/yomi-spot/provider	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/provider/tencent/guest	0.099s
+ok  	github.com/hwwadmin/yomi-spot/state	0.061s
+ok  	github.com/hwwadmin/yomi-spot/task	0.102s
+?   	github.com/hwwadmin/yomi-spot/task/tasktest	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/worker	3.764s
+ok  	github.com/hwwadmin/yomi-spot/worker/internal/execution	0.115s
+ok  	github.com/hwwadmin/yomi-spot/worker/internal/lifecycle	3.451s
+?   	github.com/hwwadmin/yomi-spot/postgres/examples/embedded	[no test files]
+?   	github.com/hwwadmin/yomi-spot/postgres/examples/embedded/host	[no test files]
+?   	github.com/hwwadmin/yomi-spot/postgres/examples/embedded/mapping	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/postgres/integration	196.068s
+ok  	github.com/hwwadmin/yomi-spot/postgres/internal/pgutil	0.076s
+ok  	github.com/hwwadmin/yomi-spot/postgres/pghost	6.987s
+ok  	github.com/hwwadmin/yomi-spot/postgres/pgqueue	10.718s
+ok  	github.com/hwwadmin/yomi-spot/postgres/pgqueue/internal/txqueue	8.895s
+ok  	github.com/hwwadmin/yomi-spot/postgres/pgqueue/tableworker	12.320s
+?   	github.com/hwwadmin/yomi-spot/postgres/pgstate	[no test files]
+ok  	github.com/hwwadmin/yomi-spot/provider/tencent/cvm	3.498s
+ok  	github.com/hwwadmin/yomi-spot/provider/tencent/cvm/integration	7.539s
+?   	github.com/hwwadmin/yomi-spot/provider/tencent/cvm/integration/installer	[no test files]
+?   	github.com/hwwadmin/yomi-spot/provider/tencent/cvm/integration/internal/smoke	[no test files]
+?   	github.com/hwwadmin/yomi-spot/provider/tencent/cvm/integration/worker	[no test files]
+test suite exit 0
+vet exit 0
+diff exit 0

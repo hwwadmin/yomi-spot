@@ -244,8 +244,14 @@ func (q *queue) candidates(ctx context.Context, t *txqueue.Tx, v *view) error {
 		return nil
 	}
 	args := append(slices.Clone(query.Args), t.Key)
+	jobs := t.Schema + ".jobs"
+	if v.purpose == sampleRows && len(q.routes) == 1 {
+		// 终态只需参与排除。将投影放在外连接右侧，避免哈希表和临时文件
+		// 携带每条历史任务的 JSON。仍保留终态键，不能让它变成未匹配的新任务。
+		jobs = "(SELECT pool,task_id,terminal,CASE WHEN NOT terminal THEN data END AS data FROM " + jobs + ")"
+	}
 	source := "SELECT " + fields.fields + ",j.data" + base +
-		" LEFT JOIN " + t.Schema + ".jobs j ON j.pool=$" + fmt.Sprint(len(args)) + " AND j.task_id=c.task_id" +
+		" LEFT JOIN " + jobs + " j ON j.pool=$" + fmt.Sprint(len(args)) + " AND j.task_id=c.task_id" +
 		" WHERE j.terminal IS NOT TRUE"
 	if len(q.routes) == 1 {
 		if v.prefix > 0 {
